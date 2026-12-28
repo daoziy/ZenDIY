@@ -2,19 +2,19 @@
 	"id": "Zen Workflow Kit",
 	"homepage": "",
 	"author": "Local customization",
-	"name": "Zen Workflow Kit",
-	"description": "Zen 文件夹新标签定位、关闭后返回上方标签、书签文件夹右键快速收藏",
-	"version": "0.1.1",
+	"name": "ZenDIY",
+	"description": "Zen 浏览器个人定制：文件夹标签行为、关闭标签定位、快捷书签收藏及可配置选项",
+	"version": "0.2.0",
 	"createdAt": "2026-12-27",
 	"updatedAt": "2026-12-28",
 	"readme": "README_zh-CN.md",
 	"scripts": {
 		"ZenWorkflowKit.uc.js": {
-			"name": "Zen Workflow Kit Core",
-			"description": "文件夹标签管理、关闭后上方标签优先、书签文件夹快捷收藏",
+			"name": "ZenDIY Core",
+			"description": "ZenDIY 核心功能脚本（选项在 Sine 的模组偏好设置中调整）",
 			"include": ["chrome://browser/content/browser.xhtml"]
 		}
 	},
-	"tags": ["Javascript", "Tabs", "Bookmarks"],
+	"tags": ["ZenDIY", "Javascript", "Tabs", "Bookmarks", "Customization"],
 	"fork": ["zen"]
 }

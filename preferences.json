@@ -1,0 +1,42 @@
+[
+	{
+		"property": "mod.zendiy.enable_folder_tabs",
+		"label": "文件夹内新标签自动归位",
+		"type": "checkbox",
+		"defaultValue": true
+	},
+	{
+		"property": "mod.zendiy.enable_left_tab_on_close",
+		"label": "关闭标签后激活上方标签",
+		"type": "checkbox",
+		"defaultValue": true
+	},
+	{
+		"property": "mod.zendiy.enable_bookmark_folder_action",
+		"label": "启用“添加网页到文件夹”右键菜单",
+		"type": "checkbox",
+		"defaultValue": true
+	},
+	{
+		"property": "mod.zendiy.edit_title_before_saving",
+		"label": "添加书签前允许编辑标题",
+		"type": "checkbox",
+		"defaultValue": true
+	},
+	{
+		"property": "mod.zendiy.bookmark_position",
+		"label": "新书签在目标文件夹中的位置",
+		"type": "dropdown",
+		"defaultValue": "end",
+		"options": [
+			{
+				"label": "底部（默认，添加到最后）",
+				"value": "end"
+			},
+			{
+				"label": "顶部（添加到最前）",
+				"value": "start"
+			}
+		]
+	}
+]

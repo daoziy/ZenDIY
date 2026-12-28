@@ -1,14 +1,14 @@
 /*
- * Zen Workflow Kit 0.1.1
+ * ZenDIY 0.2.0
  * Target: Zen Browser 1.28b / Firefox 162.x
  *
- * Features:
+ * Features are configurable through Sine's native mod preferences page.
  *  1. Keep related tabs opened from a Zen folder in that folder, immediately
  *     after the source tab.
  *  2. When the active tab is closed, select the visible tab immediately above
  *     it (falling back to the next visible tab at the top of the strip).
- *  3. Add a context-menu command to save the current page directly into the
- *     bookmark folder that was right-clicked.
+ *  3. Add the current page to a right-clicked bookmark folder, with an optional
+ *     title editor and configurable top/bottom insertion position.
  *
  * This is privileged browser-chrome code. Zen internals may change between
  *     releases. Back up the profile before installing or updating this mod.
@@ -17,31 +17,82 @@
 (() => {
 	"use strict";
 
-	const MOD = "[ZenWorkflowKit]";
-	const VERSION = "0.1.1";
+	const MOD = "[ZenDIY]";
+	const VERSION = "0.2.0";
 	const PREF_CLOSE_MRU = "zen.tabs.select-recently-used-on-close";
-	const BOOKMARK_ITEM_ID = "zen-workflow-kit-bookmark-current-in-folder";
-	const BOOKMARK_SEPARATOR_ID = "zen-workflow-kit-bookmark-separator";
+	const PREFS = Object.freeze({
+		folderTabs: "mod.zendiy.enable_folder_tabs",
+		closeLeft: "mod.zendiy.enable_left_tab_on_close",
+		bookmarkMenu: "mod.zendiy.enable_bookmark_folder_action",
+		editBookmarkTitle: "mod.zendiy.edit_title_before_saving",
+		bookmarkPosition: "mod.zendiy.bookmark_position",
+	});
+	const BOOKMARK_ITEM_ID = "zendiy-add-page-to-folder";
+	const BOOKMARK_SEPARATOR_ID = "zendiy-bookmark-folder-separator";
 
-	if (window.__zenWorkflowKitLoaded) return;
+	if (window.__zenDIYLoaded) return;
 	if (!window.gBrowser || !window.Services) {
 		console.warn(MOD, "未找到 gBrowser / Services，脚本未启动。");
 		return;
 	}
-	window.__zenWorkflowKitLoaded = true;
+	window.__zenDIYLoaded = true;
 
 	const log = (...args) => console.info(MOD, ...args);
 	const warn = (...args) => console.warn(MOD, ...args);
 	const error = (...args) => console.error(MOD, ...args);
 	const tabContainer = gBrowser.tabContainer;
 
-	// ---------- Shared browser helpers ----------
+	// ---------- Preferences ----------
 
-	try {
-		Services.prefs.setBoolPref(PREF_CLOSE_MRU, false);
-	} catch (err) {
-		warn("无法关闭 Zen 的最近使用标签优先行为：", err);
+	function getBoolPref(name, fallback) {
+		try {
+			return Services.prefs.getBoolPref(name, fallback);
+		} catch (_) {
+			return fallback;
+		}
 	}
+
+	function getStringPref(name, fallback) {
+		try {
+			return Services.prefs.getStringPref(name, fallback);
+		} catch (_) {
+			return fallback;
+		}
+	}
+
+	function isEnabled(name) {
+		return getBoolPref(name, true);
+	}
+
+	// Zen's MRU preference must be disabled while ZenDIY enforces left-tab
+	// selection. When the feature is switched off, clear the user override so
+	// Zen returns to its own packaged default.
+	function syncNativeClosePreference() {
+		try {
+			if (isEnabled(PREFS.closeLeft)) {
+				Services.prefs.setBoolPref(PREF_CLOSE_MRU, false);
+			} else if (Services.prefs.prefHasUserValue(PREF_CLOSE_MRU)) {
+				Services.prefs.clearUserPref(PREF_CLOSE_MRU);
+			}
+		} catch (err) {
+			warn("同步 Zen 原生关闭标签设置失败：", err);
+		}
+	}
+
+	const closePreferenceObserver = {
+		observe() {
+			syncNativeClosePreference();
+			if (!isEnabled(PREFS.closeLeft)) cancelPendingCloseFocus("关闭后返回上方标签功能已关闭");
+		},
+	};
+	try {
+		syncNativeClosePreference();
+		Services.prefs.addObserver(PREFS.closeLeft, closePreferenceObserver);
+	} catch (err) {
+		warn("注册关闭标签设置监听失败：", err);
+	}
+
+	// ---------- Shared browser helpers ----------
 
 	function isUsableTab(tab, closingTab = null) {
 		if (!tab || tab === closingTab || !tab.isConnected) return false;
@@ -80,6 +131,7 @@
 	}
 
 	function scheduleFocusAfterClose(closingTab, targetTab, source = "unknown") {
+		if (!isEnabled(PREFS.closeLeft)) return;
 		if (!closingTab || !targetTab || closeJobsScheduled.has(closingTab)) return;
 		closeJobsScheduled.add(closingTab);
 		cancelPendingCloseFocus("发生了新的标签关闭");
@@ -132,7 +184,8 @@
 
 		const wrappedRemoveTab = function (tab, ...args) {
 			const closingTab = tab || this.selectedTab;
-			const wasSelected = closingTab === this.selectedTab;
+			const shouldHandleClose = isEnabled(PREFS.closeLeft);
+			const wasSelected = shouldHandleClose && closingTab === this.selectedTab;
 			const targetTab = wasSelected ? getPreviousVisibleTab(closingTab) : null;
 			let result;
 			nativeRemoveDepth++;
@@ -159,6 +212,7 @@
 	}
 
 	function onTabClose(event) {
+		if (!isEnabled(PREFS.closeLeft)) return;
 		const closingTab = event.target;
 		if (!closingTab || event.detail?.adoptedBy || event.detail?.inMultiselection) return;
 
@@ -187,6 +241,7 @@
 	}
 
 	function keepRelatedTabInFolder(tab, selectedAtOpen) {
+		if (!isEnabled(PREFS.folderTabs)) return;
 		if (!tab || !tab.isConnected || tab === selectedAtOpen) return;
 
 		const owner = getOpenerTab(tab, selectedAtOpen);
@@ -304,10 +359,24 @@
 		}
 	}
 
+	function getBookmarkIconDataURI() {
+		// Compact folder + bookmark + badge icon; encoded inline so the menu
+		// item does not depend on a separately installed image file.
+		const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+			<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#4F8CFF"/><stop offset="1" stop-color="#7257D8"/></linearGradient></defs>
+			<rect x="1" y="1" width="22" height="22" rx="6" fill="url(#g)"/>
+			<path d="M4.7 7.4h5.1l1.5 1.6h8v8.2c0 .8-.6 1.4-1.4 1.4H6.1c-.8 0-1.4-.6-1.4-1.4V7.4Z" fill="#fff" fill-opacity=".96"/>
+			<path d="M9 10.1h6.3v6.1l-3.15-1.8L9 16.2v-6.1Z" fill="#426BD6"/>
+			<circle cx="18.5" cy="6" r="4" fill="#FFC857" stroke="#fff" stroke-width="1.2"/>
+			<path d="M18.5 4.1v3.8M16.6 6h3.8" stroke="#654400" stroke-width="1.25" stroke-linecap="round"/>
+		</svg>`;
+		return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+	}
+
 	function ensureBookmarkContextItem() {
 		const popup = document.getElementById("placesContext");
-		if (!popup || popup.dataset.zenWorkflowKitBound === "true") return;
-		popup.dataset.zenWorkflowKitBound = "true";
+		if (!popup || popup.dataset.zenDIYBound === "true") return;
+		popup.dataset.zenDIYBound = "true";
 
 		const separator = document.createXULElement("menuseparator");
 		separator.id = BOOKMARK_SEPARATOR_ID;
@@ -315,8 +384,10 @@
 
 		const item = document.createXULElement("menuitem");
 		item.id = BOOKMARK_ITEM_ID;
-		item.setAttribute("label", "收藏当前网页到此文件夹");
+		item.setAttribute("label", "添加网页到文件夹");
 		item.setAttribute("class", "menuitem-iconic");
+		item.setAttribute("tooltiptext", "将当前网页添加到所选书签文件夹");
+		item.setAttribute("style", `list-style-image: url(\"${getBookmarkIconDataURI()}\");`);
 		item.hidden = true;
 		item.addEventListener("command", () => addCurrentTabToFolder(item.dataset.folderGuid, item));
 
@@ -326,6 +397,13 @@
 		// Bubble phase lets Firefox's own Places context-menu handler populate
 		// popup._view before we inspect the selected result node.
 		popup.addEventListener("popupshowing", () => {
+			if (!isEnabled(PREFS.bookmarkMenu)) {
+				separator.hidden = true;
+				item.hidden = true;
+				item.disabled = true;
+				delete item.dataset.folderGuid;
+				return;
+			}
 			const triggers = [
 				popup.triggerNode,
 				PlacesUIUtils?.lastContextMenuTriggerNode,
@@ -360,8 +438,188 @@
 		});
 	}
 
+	function getBookmarkInsertionIndex() {
+		const position = getStringPref(PREFS.bookmarkPosition, "end");
+		if (position === "start") return 0;
+		return PlacesUtils?.bookmarks?.DEFAULT_INDEX ?? -1;
+	}
+
+	function createBookmarkTitleEditor(draft, menuItem) {
+		const createHTML = tag => document.createElementNS("http://www.w3.org/1999/xhtml", tag);
+		const oldEditor = document.getElementById("zendiy-bookmark-title-editor");
+		oldEditor?.remove();
+
+		const overlay = createHTML("div");
+		overlay.id = "zendiy-bookmark-title-editor";
+		overlay.setAttribute("role", "presentation");
+		overlay.style.cssText = [
+			"position:fixed", "inset:0", "z-index:2147483647", "display:flex",
+			"align-items:center", "justify-content:center", "padding:24px",
+			"background:rgba(10,15,28,.34)", "backdrop-filter:blur(4px)",
+		].join(";");
+
+		const dialog = createHTML("section");
+		dialog.setAttribute("role", "dialog");
+		dialog.setAttribute("aria-modal", "true");
+		dialog.setAttribute("aria-labelledby", "zendiy-bookmark-title-heading");
+		dialog.style.cssText = [
+			"box-sizing:border-box", "width:min(420px,100%)", "padding:22px 22px 18px",
+			"border:1px solid var(--arrowpanel-border-color,rgba(0,0,0,.12))",
+			"border-radius:16px", "background:var(--arrowpanel-background,#fff)",
+			"color:var(--arrowpanel-color,#202124)",
+			"box-shadow:0 22px 70px rgba(0,0,0,.28)",
+			"font:menu", "display:flex", "flex-direction:column", "gap:12px",
+		].join(";");
+
+		const heading = createHTML("div");
+		heading.id = "zendiy-bookmark-title-heading";
+		heading.textContent = "添加网页到文件夹";
+		heading.style.cssText = "font-size:16px;font-weight:650;letter-spacing:.1px;";
+
+		const destination = createHTML("div");
+		destination.textContent = `目标文件夹：${draft.folderTitle || "书签文件夹"}`;
+		destination.style.cssText = "font-size:12px;opacity:.72;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+
+		const fieldLabel = createHTML("label");
+		fieldLabel.textContent = "网页标题";
+		fieldLabel.setAttribute("for", "zendiy-bookmark-title-input");
+		fieldLabel.style.cssText = "font-size:12px;font-weight:600;margin-top:2px;";
+
+		const input = createHTML("input");
+		input.id = "zendiy-bookmark-title-input";
+		input.type = "text";
+		input.value = draft.title;
+		input.autocomplete = "off";
+		input.spellcheck = false;
+		input.style.cssText = [
+			"box-sizing:border-box", "width:100%", "height:38px", "padding:0 11px",
+			"border:1px solid var(--input-border-color,rgba(127,127,127,.36))",
+			"border-radius:9px", "background:var(--input-bgcolor,Field)",
+			"color:var(--input-color,FieldText)", "font:inherit", "font-size:13px",
+			"outline-offset:2px",
+		].join(";");
+
+		const status = createHTML("div");
+		status.setAttribute("aria-live", "polite");
+		status.style.cssText = "min-height:16px;font-size:11px;color:var(--warning-color,#b45309);";
+
+		const footer = createHTML("div");
+		footer.style.cssText = "display:flex;justify-content:flex-end;gap:8px;margin-top:2px;";
+
+		const makeButton = (label, primary = false) => {
+			const button = createHTML("button");
+			button.type = "button";
+			button.textContent = label;
+			button.style.cssText = [
+				"min-width:76px", "height:34px", "padding:0 13px", "border-radius:9px",
+				"border:1px solid " + (primary ? "transparent" : "var(--button-border-color,rgba(127,127,127,.28))"),
+				"background:" + (primary ? "var(--button-primary-bgcolor,#2563eb)" : "var(--button-bgcolor,rgba(127,127,127,.10))"),
+				"color:" + (primary ? "var(--button-primary-color,#fff)" : "var(--button-color,inherit)"),
+				"font:inherit", "font-size:12px", "font-weight:600", "cursor:pointer",
+			].join(";");
+			return button;
+		};
+
+		const cancelButton = makeButton("取消");
+		const saveButton = makeButton("添加书签", true);
+		footer.append(cancelButton, saveButton);
+		dialog.append(heading, destination, fieldLabel, input, status, footer);
+		overlay.appendChild(dialog);
+		document.documentElement.appendChild(overlay);
+
+		let finished = false;
+		const closeEditor = () => {
+			if (finished) return;
+			finished = true;
+			overlay.remove();
+		};
+		const submit = async () => {
+			if (finished) return;
+			const title = input.value.trim() || draft.uri.spec;
+			saveButton.disabled = true;
+			cancelButton.disabled = true;
+			input.disabled = true;
+			saveButton.textContent = "正在添加…";
+			try {
+				await saveBookmarkToFolder({ ...draft, title }, menuItem);
+				status.style.color = "var(--success-color,#15803d)";
+				status.textContent = "已添加到目标文件夹。";
+				window.setTimeout(closeEditor, 550);
+			} catch (err) {
+				status.textContent = `添加失败：${err.message || err}`;
+				saveButton.disabled = false;
+				cancelButton.disabled = false;
+				input.disabled = false;
+				saveButton.textContent = "重试";
+				input.focus();
+			}
+		};
+
+		cancelButton.addEventListener("click", closeEditor);
+		saveButton.addEventListener("click", submit);
+		overlay.addEventListener("mousedown", event => {
+			if (event.target === overlay) closeEditor();
+		});
+		overlay.addEventListener("keydown", event => {
+			if (event.key === "Escape") {
+				event.preventDefault();
+				closeEditor();
+			} else if (event.key === "Enter" && event.target === input) {
+				event.preventDefault();
+				submit();
+			}
+		});
+
+		window.requestAnimationFrame(() => {
+			input.focus();
+			input.select();
+		});
+	}
+
+	async function saveBookmarkToFolder(draft, menuItem) {
+		if (!PlacesUtils?.bookmarks?.insert) {
+			throw new Error("Places 书签数据库服务未成功加载。请检查控制台中的 PlacesUtils 导入错误。");
+		}
+		const index = getBookmarkInsertionIndex();
+		let savedGuid = null;
+
+		// Prefer PlacesTransactions so the operation participates in Undo/Redo.
+		if (typeof PlacesTransactions?.NewBookmark === "function") {
+			try {
+				const transaction = PlacesTransactions.NewBookmark({
+					parentGuid: draft.folderGuid,
+					index,
+					title: draft.title,
+					url: draft.uri,
+				});
+				savedGuid = await transaction.transact();
+			} catch (transactionError) {
+				warn("PlacesTransactions 写入失败，改用书签数据库 API：", transactionError);
+			}
+		}
+
+		if (!savedGuid) {
+			const inserted = await PlacesUtils.bookmarks.insert({
+				parentGuid: draft.folderGuid,
+				index,
+				title: draft.title,
+				url: draft.uri.spec,
+			});
+			savedGuid = inserted?.guid || null;
+		}
+		if (!savedGuid) throw new Error("书签服务没有返回新书签 GUID，无法确认添加结果。");
+
+		log(`已添加网页到文件夹：${draft.folderTitle || draft.folderGuid}`, { guid: savedGuid, index });
+		if (menuItem) {
+			const originalLabel = "添加网页到文件夹";
+			menuItem.setAttribute("label", "已添加到此文件夹");
+			window.setTimeout(() => menuItem.setAttribute("label", originalLabel), 1400);
+		}
+	}
+
 	async function addCurrentTabToFolder(folderGuid, menuItem) {
 		try {
+			if (!isEnabled(PREFS.bookmarkMenu)) return;
 			if (!PlacesUtils?.bookmarks?.fetch || !PlacesUtils?.bookmarks?.insert) {
 				throw new Error("Places 书签数据库服务未成功加载。请检查控制台中的 PlacesUtils 导入错误。");
 			}
@@ -383,50 +641,32 @@
 			}
 
 			const title = String(browser.contentTitle || tab.getAttribute("label") || uri.spec).trim() || uri.spec;
-			let savedGuid = null;
+			const draft = {
+				folderGuid,
+				folderTitle: folder.title || "书签文件夹",
+				uri,
+				title,
+			};
 
-			// Prefer the official transaction path so Undo/Redo remains available.
-			if (typeof PlacesTransactions?.NewBookmark === "function") {
-				try {
-					const transaction = PlacesTransactions.NewBookmark({
-						parentGuid: folderGuid,
-						index: 0,
-						title,
-						url: uri,
-					});
-					savedGuid = await transaction.transact();
-				} catch (transactionError) {
-					warn("PlacesTransactions 写入失败，改用书签数据库 API：", transactionError);
-				}
-			}
-
-			// The direct Bookmarks API is a reliable fallback if the transaction
-			// module is unavailable or the build has changed its transaction API.
-			if (!savedGuid) {
-				const inserted = await PlacesUtils.bookmarks.insert({
-					parentGuid: folderGuid,
-					index: 0,
-					title,
-					url: uri.spec,
-				});
-				savedGuid = inserted?.guid || null;
-			}
-			if (!savedGuid) throw new Error("书签服务没有返回新书签 GUID，无法确认收藏结果。");
-
-			log(`已收藏到文件夹：${folder.title || folderGuid}`, { guid: savedGuid });
-			if (menuItem) {
-				const originalLabel = "收藏当前网页到此文件夹";
-				menuItem.setAttribute("label", "已收藏到此文件夹");
-				window.setTimeout(() => menuItem.setAttribute("label", originalLabel), 1400);
+			if (isEnabled(PREFS.editBookmarkTitle)) {
+				createBookmarkTitleEditor(draft, menuItem);
+			} else {
+				await saveBookmarkToFolder(draft, menuItem);
 			}
 		} catch (err) {
-			error("收藏当前网页失败：", err);
+			error("添加网页到文件夹失败：", err);
 			try {
-				Services.prompt.alert(window, "Zen Workflow Kit", `收藏失败：${err.message || err}`);
+				Services.prompt.alert(window, "ZenDIY", `添加失败：${err.message || err}`);
 			} catch (_) {}
 		}
 	}
 
 	ensureBookmarkContextItem();
-	log(`已启动 v${VERSION}。文件夹新标签、关闭后上方标签、书签文件夹快捷收藏均已启用。`);
+	log(`已启动 v${VERSION}。功能状态：`, {
+		folderTabs: isEnabled(PREFS.folderTabs),
+		closeLeft: isEnabled(PREFS.closeLeft),
+		bookmarkMenu: isEnabled(PREFS.bookmarkMenu),
+		editBookmarkTitle: isEnabled(PREFS.editBookmarkTitle),
+		bookmarkPosition: getStringPref(PREFS.bookmarkPosition, "end"),
+	});
 })();
