@@ -3,15 +3,15 @@
 	"homepage": "",
 	"author": "Local customization",
 	"name": "Zen Workflow Kit",
-	"description": "Zen 文件夹新标签定位、关闭后返回左侧标签、书签文件夹右键快速收藏",
-	"version": "0.1.0",
+	"description": "Zen 文件夹新标签定位、关闭后返回上方标签、书签文件夹右键快速收藏",
+	"version": "0.1.1",
 	"createdAt": "2026-12-27",
-	"updatedAt": "2026-12-27",
+	"updatedAt": "2026-12-28",
 	"readme": "README_zh-CN.md",
 	"scripts": {
 		"ZenWorkflowKit.uc.js": {
 			"name": "Zen Workflow Kit Core",
-			"description": "文件夹标签管理、关闭后焦点控制、书签文件夹快捷收藏",
+			"description": "文件夹标签管理、关闭后上方标签优先、书签文件夹快捷收藏",
 			"include": ["chrome://browser/content/browser.xhtml"]
 		}
 	},
