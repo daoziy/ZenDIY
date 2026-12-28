@@ -6,6 +6,12 @@
 		"defaultValue": true
 	},
 	{
+		"property": "mod.zendiy.keep_related_tabs_pinned",
+		"label": "置顶标签打开的新标签也保持置顶",
+		"type": "checkbox",
+		"defaultValue": true
+	},
+	{
 		"property": "mod.zendiy.enable_left_tab_on_close",
 		"label": "关闭标签后激活上方标签",
 		"type": "checkbox",

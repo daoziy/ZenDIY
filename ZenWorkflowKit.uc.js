@@ -1,10 +1,10 @@
 /*
- * ZenDIY 0.2.0
+ * ZenDIY 0.2.1
  * Target: Zen Browser 1.28b / Firefox 162.x
  *
  * Features are configurable through Sine's native mod preferences page.
- *  1. Keep related tabs opened from a Zen folder in that folder, immediately
- *     after the source tab.
+ *  1. Keep related tabs opened from Zen folders inside the folder; related
+ *     tabs opened from standalone pinned tabs are also pinned beside the source.
  *  2. When the active tab is closed, select the visible tab immediately above
  *     it (falling back to the next visible tab at the top of the strip).
  *  3. Add the current page to a right-clicked bookmark folder, with an optional
@@ -18,10 +18,11 @@
 	"use strict";
 
 	const MOD = "[ZenDIY]";
-	const VERSION = "0.2.0";
+	const VERSION = "0.2.1";
 	const PREF_CLOSE_MRU = "zen.tabs.select-recently-used-on-close";
 	const PREFS = Object.freeze({
 		folderTabs: "mod.zendiy.enable_folder_tabs",
+		pinnedTabs: "mod.zendiy.keep_related_tabs_pinned",
 		closeLeft: "mod.zendiy.enable_left_tab_on_close",
 		bookmarkMenu: "mod.zendiy.enable_bookmark_folder_action",
 		editBookmarkTitle: "mod.zendiy.edit_title_before_saving",
@@ -229,10 +230,14 @@
 	tabContainer.addEventListener("TabClose", onTabClose, true);
 	tabContainer.addEventListener("TabSelect", onTabSelectDuringClose, true);
 
-	// ---------- Zen folder: place related tabs after their opener ----------
+	// ---------- Keep related tabs beside their source ----------
 
 	function isZenFolder(group) {
 		return !!group && (group.isZenFolder === true || group.localName === "zen-folder");
+	}
+
+	function isPinnedTab(tab) {
+		return !!(tab && (tab.pinned === true || tab.hasAttribute?.("pinned")));
 	}
 
 	function getOpenerTab(tab, selectedAtOpen) {
@@ -240,36 +245,74 @@
 			tab?.linkedBrowser?.openerTab || selectedAtOpen || null;
 	}
 
+	function moveTabImmediatelyAfter(tab, owner) {
+		if (!tab?.isConnected || !owner?.isConnected || tab === owner) return false;
+		if (typeof gBrowser.moveTabAfter === "function") {
+			gBrowser.moveTabAfter(tab, owner);
+			return true;
+		}
+		const tabs = Array.from(gBrowser.tabs || []);
+		const ownerIndex = tabs.indexOf(owner);
+		if (ownerIndex < 0 || typeof gBrowser.moveTabTo !== "function") return false;
+		gBrowser.moveTabTo(tab, ownerIndex + 1);
+		return true;
+	}
+
 	function keepRelatedTabInFolder(tab, selectedAtOpen) {
-		if (!isEnabled(PREFS.folderTabs)) return;
 		if (!tab || !tab.isConnected || tab === selectedAtOpen) return;
 
 		const owner = getOpenerTab(tab, selectedAtOpen);
 		if (!owner || !owner.isConnected) return;
 
 		const folder = owner.group;
-		if (!isZenFolder(folder)) return;
-
-		try {
-			if (tab.group !== folder) {
-				if (typeof folder.addTabs !== "function") {
-					warn("来源标签属于文件夹，但当前文件夹没有 addTabs() 接口。");
-					return;
+		if (isZenFolder(folder)) {
+			if (!isEnabled(PREFS.folderTabs)) return;
+			try {
+				if (tab.group !== folder) {
+					if (typeof folder.addTabs !== "function") {
+						warn("来源标签属于文件夹，但当前文件夹没有 addTabs() 接口。");
+						return;
+					}
+					folder.addTabs([tab]);
 				}
-				folder.addTabs([tab]);
+				moveTabImmediatelyAfter(tab, owner);
+				log("已将新标签放到来源文件夹标签右侧。");
+			} catch (err) {
+				warn("整理文件夹新标签失败：", err);
 			}
+			return;
+		}
 
-			if (typeof gBrowser.moveTabAfter === "function") {
-				gBrowser.moveTabAfter(tab, owner);
-			} else {
-				const ownerIndex = Array.from(gBrowser.tabs).indexOf(owner);
-				if (ownerIndex >= 0 && typeof gBrowser.moveTabTo === "function") {
-					gBrowser.moveTabTo(tab, { tabIndex: ownerIndex + 1 });
-				}
+		// Firefox keeps pinned tabs in a separate contiguous block. When a
+		// standalone pinned tab opens a related tab, the new tab is initially
+		// created in the regular-tab block. Pin it first, then place it directly
+		// after its opener. Ordinary unpinned tabs continue using Firefox's own
+		// insertRelatedAfterCurrent behavior and are not modified here.
+		if (!isEnabled(PREFS.pinnedTabs)) return;
+		if (isPinnedTab(owner) && !isPinnedTab(tab)) {
+			try {
+				gBrowser.pinTab(tab);
+			} catch (err) {
+				warn("无法将关联新标签加入置顶区：", err);
+				return;
 			}
-			log("已将新标签放到来源标签右侧，并归入同一文件夹。");
-		} catch (err) {
-			warn("整理文件夹新标签失败：", err);
+		}
+
+		if (isPinnedTab(owner) && isPinnedTab(tab)) {
+			const moveAfterPinnedOwner = () => {
+				if (!tab.isConnected || !owner.isConnected || !isPinnedTab(tab)) return;
+				try {
+					if (!moveTabImmediatelyAfter(tab, owner)) {
+						warn("新标签已置顶，但无法调整到来源标签下方。");
+						return;
+					}
+					log("已将置顶标签打开的新标签加入置顶区，并放到来源标签下方。");
+				} catch (err) {
+					warn("调整置顶区新标签位置失败：", err);
+				}
+			};
+			moveAfterPinnedOwner();
+			window.setTimeout(moveAfterPinnedOwner, 80);
 		}
 	}
 
@@ -280,6 +323,46 @@
 	}
 
 	tabContainer.addEventListener("TabOpen", onTabOpen, true);
+
+	// ---------- Preserve the source-language page title ----------
+
+	// Translation add-ons sometimes rewrite document.title. Keep the first
+	// title reported for each top-level navigation so bookmarks can prefer it.
+	const originalPageTitles = new WeakMap();
+	const pageTitleLocations = new WeakMap();
+	const pageTitleProgressListener = {
+		onLocationChange(browser, webProgress, request, location, flags) {
+			if (!browser || (webProgress && !webProgress.isTopLevel)) return;
+			try {
+				const sameDocumentFlag = Ci.nsIWebProgressListener.LOCATION_CHANGE_SAME_DOCUMENT;
+				if (typeof sameDocumentFlag === "number" && (flags & sameDocumentFlag)) return;
+			} catch (_) {}
+			originalPageTitles.delete(browser);
+			pageTitleLocations.set(browser, location?.spec || browser?.currentURI?.spec || "");
+		},
+	};
+
+	// DOMTitleChanged is dispatched on the browser element in the parent
+	// process. Unlike addTabsProgressListener, this event also exposes title
+	// updates, so capture the first real title before a translator rewrites it.
+	function onDOMTitleChanged(event) {
+		const browser = event.target?.localName === "browser"
+			? event.target
+			: event.target?.closest?.("browser");
+		if (!browser || originalPageTitles.has(browser)) return;
+		const value = String(browser.contentTitle || "").trim();
+		const currentURL = browser.currentURI?.spec || pageTitleLocations.get(browser) || "";
+		if (!value || value === currentURL || /^about:blank$/i.test(currentURL)) return;
+		originalPageTitles.set(browser, { title: value, url: currentURL });
+		log("已缓存网页首次标题（书签优先使用该标题）。", value);
+	}
+
+	try {
+		gBrowser.addTabsProgressListener(pageTitleProgressListener);
+		gBrowser.addEventListener("DOMTitleChanged", onDOMTitleChanged, true);
+	} catch (err) {
+		warn("无法注册原始网页标题监听，将使用网页元数据作为备用：", err);
+	}
 
 	// ---------- Bookmark folder context-menu command ----------
 
@@ -359,18 +442,10 @@
 		}
 	}
 
+	const BOOKMARK_ICON_DATA_URI = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAC8klEQVR42l2TT2gcZRjGf+8338zOZLPbNFlsiNQGDI2KNBqFbPDYgr2IUggoetdivYtaltz1pFYogheLkBwEpf9QEbyI6MU/BzVqKrGpNWmTzXZmdmfm+14PaxR8Ls/pgYeH5ycAdNSwLB7g+MvdiTBNDf/XnaFdeW9qG9BOR83ysnjZD598JW0njfisz/w83htRj/GKODCqaOkASML4h0HWe2Pl3MSlTkeNADx+Nlu0YXS1GAQNl1cYBXEeC4hXxHlGYwjwWAnRSvAuPXXh7YMfytLSSpDd/9SVJA5PPHy4KOJIQ1dCI4bQeASlGMCnXxTkqcPi3Vhz1Pqy/+PN375+1AYzh1u9np87OY+eeTIKK49YAx9cvM3Hn+9ijLBwrM5rL46zdcux8UcVXL6aahLJ9MFD0zM23+1GxnppNRBA+wMYieHaZsnvmxWBFVrjJS89ZwEL1AgFuXypr804sOb6Zk49hoUHhivXa2AEkshgDAgwEhu8BzfckaVTdcYayI0bJRYgQCk9DBz0CziQwF7muGs8ZCQx7PUqMNDLFWuVXgpGIfynE6ZSSgd5BXkBNlDmjsacaDdIasIvGwXdTIlEiETY9YB6KMFCH1QRHdYNDJQeHnmwzrur29zJHC883SKyyidb35NKzmPhHIETSkosxATqsRacB++hKIUwDjj97CFUlNgIX+6ssZbeZDJpcjH9hsnmnH61nWGnJuqu6Hv5a8vr0SlDWgMREBm+2QGjwHgUcQ9jtGp1IpNza1Cauni1kwvrW9vfLv78/qou/rqWlkFgQryqqAKKeECVOGixM71D90DXyWf3mY2N7M/Z2fV1AXjm9NYTYpofDbISV+QYr0MO9l09UsHdYzVGoojbuwFOtp9/Z/XI+aDTUfPW6/Wfjs2f+W40SWbjQBtxJFVipYprUsWhVEloqqQmZT6oimzg143Ze/XcypHz/8K0T2S7vZLMPHT83nBQBZTFfygXEJtQocQG16+9eaG9Byog+jfmN14MqUom5gAAAABJRU5ErkJggg==";
+
 	function getBookmarkIconDataURI() {
-		// Compact folder + bookmark + badge icon; encoded inline so the menu
-		// item does not depend on a separately installed image file.
-		const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
-			<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#4F8CFF"/><stop offset="1" stop-color="#7257D8"/></linearGradient></defs>
-			<rect x="1" y="1" width="22" height="22" rx="6" fill="url(#g)"/>
-			<path d="M4.7 7.4h5.1l1.5 1.6h8v8.2c0 .8-.6 1.4-1.4 1.4H6.1c-.8 0-1.4-.6-1.4-1.4V7.4Z" fill="#fff" fill-opacity=".96"/>
-			<path d="M9 10.1h6.3v6.1l-3.15-1.8L9 16.2v-6.1Z" fill="#426BD6"/>
-			<circle cx="18.5" cy="6" r="4" fill="#FFC857" stroke="#fff" stroke-width="1.2"/>
-			<path d="M18.5 4.1v3.8M16.6 6h3.8" stroke="#654400" stroke-width="1.25" stroke-linecap="round"/>
-		</svg>`;
-		return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+		return BOOKMARK_ICON_DATA_URI;
 	}
 
 	function ensureBookmarkContextItem() {
@@ -387,7 +462,10 @@
 		item.setAttribute("label", "添加网页到文件夹");
 		item.setAttribute("class", "menuitem-iconic");
 		item.setAttribute("tooltiptext", "将当前网页添加到所选书签文件夹");
-		item.setAttribute("style", `list-style-image: url(\"${getBookmarkIconDataURI()}\");`);
+		// XUL menuitems reliably consume the image attribute. Keep the CSS
+		// fallback as well for themes that render icons through list-style-image.
+		item.setAttribute("image", getBookmarkIconDataURI());
+		item.setAttribute("style", `list-style-image: url(\"${getBookmarkIconDataURI()}\") !important;`);
 		item.hidden = true;
 		item.addEventListener("command", () => addCurrentTabToFolder(item.dataset.folderGuid, item));
 
@@ -542,9 +620,7 @@
 			saveButton.textContent = "正在添加…";
 			try {
 				await saveBookmarkToFolder({ ...draft, title }, menuItem);
-				status.style.color = "var(--success-color,#15803d)";
-				status.textContent = "已添加到目标文件夹。";
-				window.setTimeout(closeEditor, 550);
+				closeEditor();
 			} catch (err) {
 				status.textContent = `添加失败：${err.message || err}`;
 				saveButton.disabled = false;
@@ -610,11 +686,45 @@
 		if (!savedGuid) throw new Error("书签服务没有返回新书签 GUID，无法确认添加结果。");
 
 		log(`已添加网页到文件夹：${draft.folderTitle || draft.folderGuid}`, { guid: savedGuid, index });
-		if (menuItem) {
-			const originalLabel = "添加网页到文件夹";
-			menuItem.setAttribute("label", "已添加到此文件夹");
-			window.setTimeout(() => menuItem.setAttribute("label", originalLabel), 1400);
+	}
+
+
+	function readOriginalMetadataTitle(browser) {
+		try {
+			const doc = browser?.contentDocument;
+			if (!doc) return "";
+			const selectors = [
+				'meta[property="og:title"]',
+				'meta[name="twitter:title"]',
+				'meta[property="twitter:title"]',
+				'meta[name="title"]',
+			];
+			for (const selector of selectors) {
+				const value = doc.querySelector(selector)?.getAttribute("content")?.trim();
+				if (value) return value;
+			}
+		} catch (err) {
+			// Remote content documents may not be directly readable in every build.
+			warn("读取网页原始标题元数据失败，将尝试标题事件缓存：", err);
 		}
+		return "";
+	}
+
+	function getOriginalBookmarkTitle(browser, tab, uri) {
+		// Open Graph / Twitter metadata is usually left untouched by page
+		// translation extensions, so prefer it when present.
+		const metadataTitle = readOriginalMetadataTitle(browser);
+		if (metadataTitle) return metadataTitle;
+
+		const cached = originalPageTitles.get(browser);
+		const currentURL = uri?.spec || browser?.currentURI?.spec || "";
+		if (cached?.title && (!cached.url || !currentURL || cached.url === currentURL)) {
+			return cached.title;
+		}
+
+		// Fallback for sites without original-language metadata and tabs that
+		// were already open before ZenDIY was loaded.
+		return String(browser?.contentTitle || tab?.getAttribute("label") || currentURL).trim() || currentURL;
 	}
 
 	async function addCurrentTabToFolder(folderGuid, menuItem) {
@@ -640,7 +750,7 @@
 				throw new Error("javascript: 和 data: 页面不能保存为书签。");
 			}
 
-			const title = String(browser.contentTitle || tab.getAttribute("label") || uri.spec).trim() || uri.spec;
+			const title = getOriginalBookmarkTitle(browser, tab, uri);
 			const draft = {
 				folderGuid,
 				folderTitle: folder.title || "书签文件夹",
