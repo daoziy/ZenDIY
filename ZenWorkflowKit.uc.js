@@ -1,13 +1,13 @@
 /*
- * ZenDIY 0.2.1
+ * ZenDIY 0.2.2
  * Target: Zen Browser 1.28b / Firefox 162.x
  *
  * Features are configurable through Sine's native mod preferences page.
- *  1. Keep related tabs opened from Zen folders inside the folder; related
- *     tabs opened from standalone pinned tabs are also pinned beside the source.
+ *  1. Open related tabs immediately after their source in folders, pinned tabs,
+ *     and ordinary tabs.
  *  2. When the active tab is closed, select the visible tab immediately above
  *     it (falling back to the next visible tab at the top of the strip).
- *  3. Add the current page to a right-clicked bookmark folder, with an optional
+ *  3. Add the current page to a right-clicked bookmark folder with an always-on
  *     title editor and configurable top/bottom insertion position.
  *
  * This is privileged browser-chrome code. Zen internals may change between
@@ -18,14 +18,12 @@
 	"use strict";
 
 	const MOD = "[ZenDIY]";
-	const VERSION = "0.2.1";
+	const VERSION = "0.2.2";
 	const PREF_CLOSE_MRU = "zen.tabs.select-recently-used-on-close";
 	const PREFS = Object.freeze({
-		folderTabs: "mod.zendiy.enable_folder_tabs",
-		pinnedTabs: "mod.zendiy.keep_related_tabs_pinned",
 		closeLeft: "mod.zendiy.enable_left_tab_on_close",
+		relatedTabs: "mod.zendiy.open_related_tabs_after_current",
 		bookmarkMenu: "mod.zendiy.enable_bookmark_folder_action",
-		editBookmarkTitle: "mod.zendiy.edit_title_before_saving",
 		bookmarkPosition: "mod.zendiy.bookmark_position",
 	});
 	const BOOKMARK_ITEM_ID = "zendiy-add-page-to-folder";
@@ -230,7 +228,7 @@
 	tabContainer.addEventListener("TabClose", onTabClose, true);
 	tabContainer.addEventListener("TabSelect", onTabSelectDuringClose, true);
 
-	// ---------- Keep related tabs beside their source ----------
+	// ---------- Open every related tab immediately after its source ----------
 
 	function isZenFolder(group) {
 		return !!group && (group.isZenFolder === true || group.localName === "zen-folder");
@@ -258,7 +256,8 @@
 		return true;
 	}
 
-	function keepRelatedTabInFolder(tab, selectedAtOpen) {
+	function placeRelatedTabAfterSource(tab, selectedAtOpen) {
+		if (!isEnabled(PREFS.relatedTabs)) return;
 		if (!tab || !tab.isConnected || tab === selectedAtOpen) return;
 
 		const owner = getOpenerTab(tab, selectedAtOpen);
@@ -266,7 +265,6 @@
 
 		const folder = owner.group;
 		if (isZenFolder(folder)) {
-			if (!isEnabled(PREFS.folderTabs)) return;
 			try {
 				if (tab.group !== folder) {
 					if (typeof folder.addTabs !== "function") {
@@ -275,61 +273,190 @@
 					}
 					folder.addTabs([tab]);
 				}
-				moveTabImmediatelyAfter(tab, owner);
-				log("已将新标签放到来源文件夹标签右侧。");
+				const move = () => {
+					if (tab.isConnected && owner.isConnected) moveTabImmediatelyAfter(tab, owner);
+				};
+				move();
+				window.setTimeout(move, 80);
+				log("已将新标签加入来源文件夹，并放到来源标签右侧。");
 			} catch (err) {
 				warn("整理文件夹新标签失败：", err);
 			}
 			return;
 		}
 
-		// Firefox keeps pinned tabs in a separate contiguous block. When a
-		// standalone pinned tab opens a related tab, the new tab is initially
-		// created in the regular-tab block. Pin it first, then place it directly
-		// after its opener. Ordinary unpinned tabs continue using Firefox's own
-		// insertRelatedAfterCurrent behavior and are not modified here.
-		if (!isEnabled(PREFS.pinnedTabs)) return;
-		if (isPinnedTab(owner) && !isPinnedTab(tab)) {
-			try {
+		// Firefox keeps pinned tabs in a separate contiguous region. Pin a
+		// related tab first when its source is pinned, then move it next to source.
+		try {
+			if (isPinnedTab(owner) && !isPinnedTab(tab)) {
 				gBrowser.pinTab(tab);
-			} catch (err) {
-				warn("无法将关联新标签加入置顶区：", err);
-				return;
+			} else if (!isPinnedTab(owner) && isPinnedTab(tab) &&
+				typeof gBrowser.unpinTab === "function") {
+				gBrowser.unpinTab(tab);
 			}
-		}
 
-		if (isPinnedTab(owner) && isPinnedTab(tab)) {
-			const moveAfterPinnedOwner = () => {
-				if (!tab.isConnected || !owner.isConnected || !isPinnedTab(tab)) return;
-				try {
-					if (!moveTabImmediatelyAfter(tab, owner)) {
-						warn("新标签已置顶，但无法调整到来源标签下方。");
-						return;
-					}
-					log("已将置顶标签打开的新标签加入置顶区，并放到来源标签下方。");
-				} catch (err) {
-					warn("调整置顶区新标签位置失败：", err);
-				}
+			const move = () => {
+				if (!tab.isConnected || !owner.isConnected) return;
+				if (isPinnedTab(tab) !== isPinnedTab(owner)) return;
+				if (!moveTabImmediatelyAfter(tab, owner)) warn("无法将新标签移动到来源标签右侧。");
 			};
-			moveAfterPinnedOwner();
-			window.setTimeout(moveAfterPinnedOwner, 80);
+			move();
+			window.setTimeout(move, 80);
+			log(isPinnedTab(owner)
+				? "已将新标签加入置顶区，并放到来源标签右侧。"
+				: "已将新标签放到来源标签右侧。");
+		} catch (err) {
+			warn("调整关联新标签位置失败：", err);
 		}
 	}
 
 	function onTabOpen(event) {
 		const tab = event.target;
 		const selectedAtOpen = gBrowser.selectedTab;
-		window.setTimeout(() => keepRelatedTabInFolder(tab, selectedAtOpen), 0);
+		window.setTimeout(() => placeRelatedTabAfterSource(tab, selectedAtOpen), 0);
 	}
 
 	tabContainer.addEventListener("TabOpen", onTabOpen, true);
 
 	// ---------- Preserve the source-language page title ----------
 
-	// Translation add-ons sometimes rewrite document.title. Keep the first
-	// title reported for each top-level navigation so bookmarks can prefer it.
+	// Capture the page-supplied <title> before translation extensions rewrite it.
 	const originalPageTitles = new WeakMap();
 	const pageTitleLocations = new WeakMap();
+	const titleMutationObservers = new WeakMap();
+	const titleMutationObserverURLs = new WeakMap();
+
+	function currentBrowserURL(browser, doc = null) {
+		return doc?.documentURI || doc?.location?.href || browser?.currentURI?.spec || "";
+	}
+
+	function findBrowserForDocument(doc) {
+		try {
+			const direct = gBrowser.getBrowserForDocument?.(doc);
+			if (direct) return direct;
+		} catch (_) {}
+		try {
+			const embedder = doc?.defaultView?.browsingContext?.top?.embedderElement;
+			if (embedder?.localName === "browser") return embedder;
+		} catch (_) {}
+		for (const browser of gBrowser.browsers || []) {
+			try {
+				if (browser.contentDocument === doc) return browser;
+			} catch (_) {}
+		}
+		return null;
+	}
+
+	function cacheFirstOriginalTitle(browser, title, url, source) {
+		const value = String(title || "").replace(/\s+/g, " ").trim();
+		if (!browser || !value || value.length > 2048) return false;
+		if (/^(?:about:blank|about:newtab)$/i.test(value)) return false;
+		const currentURL = url || currentBrowserURL(browser);
+		const previous = originalPageTitles.get(browser);
+		const sameDocument = previous?.title && (!previous.url || !currentURL || previous.url === currentURL);
+		const incomingIsEarlierDOM = source !== "DOMTitleChanged 备用捕获";
+		if (sameDocument && !(previous.source === "DOMTitleChanged 备用捕获" && incomingIsEarlierDOM)) return false;
+		originalPageTitles.set(browser, { title: value, url: currentURL, source });
+		log(`已缓存网页初始标题（${source}）。`, value);
+		return true;
+	}
+
+	function getTitleTextFromDocument(doc) {
+		try {
+			return doc.querySelector("head > title")?.textContent?.trim() ||
+				doc.querySelector("title")?.textContent?.trim() || "";
+		} catch (_) {
+			return "";
+		}
+	}
+
+	function titleFromMutationRecords(records, doc) {
+		// First look for a text node's previous value. This catches in-place
+		// document.title rewrites performed after the original title was parsed.
+		for (const record of records) {
+			if (record.type === "characterData" && record.oldValue?.trim()) {
+				const parent = record.target?.parentElement;
+				if (parent?.closest?.("title")) return record.oldValue.trim();
+			}
+		}
+		// Removed title nodes can retain the source text after a translator
+		// replaces the complete <title> element.
+		for (const record of records) {
+			if (record.type !== "childList") continue;
+			for (const removed of record.removedNodes || []) {
+				const titleNode = removed.nodeType === 1
+					? (removed.localName === "title" ? removed : removed.querySelector?.("title"))
+					: (record.target?.localName === "title" ? record.target : null);
+				const candidate = String(titleNode?.textContent || "").trim();
+				if (candidate) return candidate;
+			}
+		}
+		// Then inspect newly added title nodes, not the entire <head> text.
+		for (const record of records) {
+			if (record.type !== "childList") continue;
+			for (const added of record.addedNodes || []) {
+				const titleNode = added.nodeType === 1
+					? (added.localName === "title" ? added : added.querySelector?.("title"))
+					: (record.target?.localName === "title" ? record.target : null);
+				const candidate = String(titleNode?.textContent || "").trim();
+				if (candidate) return candidate;
+			}
+		}
+		return getTitleTextFromDocument(doc);
+	}
+
+	function observeNewTopLevelDocument(doc, captureExistingTitle = true) {
+		try {
+			const view = doc?.defaultView;
+			if (!view || view !== view.top || !doc.documentElement) return;
+			const browser = findBrowserForDocument(doc);
+			if (!browser) return;
+			const url = currentBrowserURL(browser, doc);
+			if (!/^https?:/i.test(url)) return;
+			const MutationObserverClass = view.MutationObserver || window.MutationObserver;
+			if (!MutationObserverClass) return;
+
+			const observer = new MutationObserverClass(records => {
+				const title = titleFromMutationRecords(records, doc);
+				if (!title) return;
+				if (cacheFirstOriginalTitle(browser, title, url, "初始 title DOM")) {
+					observer.disconnect();
+					titleMutationObservers.delete(browser);
+					titleMutationObserverURLs.delete(browser);
+				}
+			});
+			observer.observe(doc.documentElement, {
+				subtree: true,
+				childList: true,
+				characterData: true,
+				characterDataOldValue: true,
+			});
+			titleMutationObservers.get(browser)?.disconnect?.();
+			titleMutationObservers.set(browser, observer);
+			titleMutationObserverURLs.set(browser, url);
+
+			// Capture a title already present at observer installation as fallback.
+			const existingTitle = getTitleTextFromDocument(doc);
+			if (existingTitle && cacheFirstOriginalTitle(browser, existingTitle, url, "document-element-inserted")) {
+				observer.disconnect();
+				titleMutationObservers.delete(browser);
+			}
+		} catch (err) {
+			warn("安装网页初始标题观察器失败：", err);
+		}
+	}
+
+	const documentElementObserver = {
+		observe(subject, topic) {
+			if (topic === "document-element-inserted") observeNewTopLevelDocument(subject);
+		},
+	};
+	try {
+		Services.obs.addObserver(documentElementObserver, "document-element-inserted");
+	} catch (err) {
+		warn("注册 document-element-inserted 观察器失败：", err);
+	}
+
 	const pageTitleProgressListener = {
 		onLocationChange(browser, webProgress, request, location, flags) {
 			if (!browser || (webProgress && !webProgress.isTopLevel)) return;
@@ -337,31 +464,40 @@
 				const sameDocumentFlag = Ci.nsIWebProgressListener.LOCATION_CHANGE_SAME_DOCUMENT;
 				if (typeof sameDocumentFlag === "number" && (flags & sameDocumentFlag)) return;
 			} catch (_) {}
-			originalPageTitles.delete(browser);
-			pageTitleLocations.set(browser, location?.spec || browser?.currentURI?.spec || "");
+			const nextURL = location?.spec || browser?.currentURI?.spec || "";
+			const observerURL = titleMutationObserverURLs.get(browser);
+			if (observerURL && nextURL && observerURL !== nextURL) {
+				titleMutationObservers.get(browser)?.disconnect?.();
+				titleMutationObservers.delete(browser);
+				titleMutationObserverURLs.delete(browser);
+			}
+			const cached = originalPageTitles.get(browser);
+			if (!cached?.url || !nextURL || cached.url !== nextURL) originalPageTitles.delete(browser);
+			pageTitleLocations.set(browser, nextURL);
 		},
 	};
 
-	// DOMTitleChanged is dispatched on the browser element in the parent
-	// process. Unlike addTabsProgressListener, this event also exposes title
-	// updates, so capture the first real title before a translator rewrites it.
 	function onDOMTitleChanged(event) {
 		const browser = event.target?.localName === "browser"
 			? event.target
 			: event.target?.closest?.("browser");
-		if (!browser || originalPageTitles.has(browser)) return;
+		if (!browser) return;
 		const value = String(browser.contentTitle || "").trim();
-		const currentURL = browser.currentURI?.spec || pageTitleLocations.get(browser) || "";
-		if (!value || value === currentURL || /^about:blank$/i.test(currentURL)) return;
-		originalPageTitles.set(browser, { title: value, url: currentURL });
-		log("已缓存网页首次标题（书签优先使用该标题）。", value);
+		const url = currentBrowserURL(browser) || pageTitleLocations.get(browser) || "";
+		cacheFirstOriginalTitle(browser, value, url, "DOMTitleChanged 备用捕获");
 	}
 
 	try {
 		gBrowser.addTabsProgressListener(pageTitleProgressListener);
 		gBrowser.addEventListener("DOMTitleChanged", onDOMTitleChanged, true);
+		// Existing documents may already be translated. Attach an observer but
+		// do not cache their current title immediately; if auto-translation changes
+		// it afterwards, MutationRecord.oldValue can still recover the source title.
+		for (const browser of gBrowser.browsers || []) {
+			if (browser.contentDocument) observeNewTopLevelDocument(browser.contentDocument, false);
+		}
 	} catch (err) {
-		warn("无法注册原始网页标题监听，将使用网页元数据作为备用：", err);
+		warn("无法注册原始网页标题监听：", err);
 	}
 
 	// ---------- Bookmark folder context-menu command ----------
@@ -711,19 +847,16 @@
 	}
 
 	function getOriginalBookmarkTitle(browser, tab, uri) {
-		// Open Graph / Twitter metadata is usually left untouched by page
-		// translation extensions, so prefer it when present.
-		const metadataTitle = readOriginalMetadataTitle(browser);
-		if (metadataTitle) return metadataTitle;
-
-		const cached = originalPageTitles.get(browser);
 		const currentURL = uri?.spec || browser?.currentURI?.spec || "";
+		const cached = originalPageTitles.get(browser);
+		// A title captured from the first source-document mutation must take
+		// precedence over metadata and contentTitle, both of which translators
+		// may rewrite.
 		if (cached?.title && (!cached.url || !currentURL || cached.url === currentURL)) {
 			return cached.title;
 		}
-
-		// Fallback for sites without original-language metadata and tabs that
-		// were already open before ZenDIY was loaded.
+		const metadataTitle = readOriginalMetadataTitle(browser);
+		if (metadataTitle) return metadataTitle;
 		return String(browser?.contentTitle || tab?.getAttribute("label") || currentURL).trim() || currentURL;
 	}
 
@@ -758,11 +891,8 @@
 				title,
 			};
 
-			if (isEnabled(PREFS.editBookmarkTitle)) {
-				createBookmarkTitleEditor(draft, menuItem);
-			} else {
-				await saveBookmarkToFolder(draft, menuItem);
-			}
+			// The editable title dialog is always shown; it is not optional.
+			createBookmarkTitleEditor(draft, menuItem);
 		} catch (err) {
 			error("添加网页到文件夹失败：", err);
 			try {
@@ -773,10 +903,10 @@
 
 	ensureBookmarkContextItem();
 	log(`已启动 v${VERSION}。功能状态：`, {
-		folderTabs: isEnabled(PREFS.folderTabs),
 		closeLeft: isEnabled(PREFS.closeLeft),
+		relatedTabsAfterSource: isEnabled(PREFS.relatedTabs),
 		bookmarkMenu: isEnabled(PREFS.bookmarkMenu),
-		editBookmarkTitle: isEnabled(PREFS.editBookmarkTitle),
+		bookmarkTitleEditor: "always enabled",
 		bookmarkPosition: getStringPref(PREFS.bookmarkPosition, "end"),
 	});
 })();

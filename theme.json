@@ -3,15 +3,15 @@
 	"homepage": "",
 	"author": "Local customization",
 	"name": "ZenDIY",
-	"description": "Zen 浏览器个人定制：置顶及文件夹标签行为、关闭标签定位、快捷书签收藏与标题保护",
-	"version": "0.2.1",
+	"description": "Zen 浏览器个人定制：标签关闭与新标签位置、快速书签收藏和原始网页标题保护",
+	"version": "0.2.2",
 	"createdAt": "2026-12-27",
-	"updatedAt": "2026-12-28",
+	"updatedAt": "2026-12-29",
 	"readme": "README_zh-CN.md",
 	"scripts": {
 		"ZenWorkflowKit.uc.js": {
 			"name": "ZenDIY Core",
-			"description": "ZenDIY 核心功能脚本（含置顶标签关联标签归位、原始网页标题保护）",
+			"description": "ZenDIY 核心脚本：统一关联标签位置、左侧标签激活、快速书签和原始标题捕获",
 			"include": [
 				"chrome://browser/content/browser.xhtml"
 			]
