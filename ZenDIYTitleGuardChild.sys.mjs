@@ -1,5 +1,5 @@
 /*
- * ZenDIY 0.2.6 - TWP title guard for Gecko content processes.
+ * ZenDIY 0.2.7 - TWP title guard for Gecko content processes.
  *
  * 0.2.5 listened only to "document-element-inserted". Gecko's initial HTML
  * parser notification for a newly created Document root is
@@ -119,7 +119,7 @@ function watchDocument(doc) {
 	log("已开始监视网页标题：", doc.documentURI || doc.URL || "");
 }
 
-export class ZenDIYTitleGuardV026Child extends JSProcessActorChild {
+export class ZenDIYTitleGuardV027Child extends JSProcessActorChild {
 	constructor() {
 		super();
 		log("内容进程 Actor 已实例化。");
