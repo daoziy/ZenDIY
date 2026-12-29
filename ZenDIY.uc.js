@@ -1,5 +1,5 @@
 /*
- * ZenDIY 0.2.11
+ * ZenDIY 0.2.12
  * Target: Zen Browser 1.28b / Firefox 162.x
  *
  * Features are configurable through Sine's native mod preferences page.
@@ -18,16 +18,30 @@
 	"use strict";
 
 	const MOD = "[ZenDIY]";
-	const VERSION = "0.2.11";
+	const VERSION = "0.2.12";
 	const PREF_CLOSE_MRU = "zen.tabs.select-recently-used-on-close";
 	const PREFS = Object.freeze({
 		closeLeft: "mod.zendiy.enable_left_tab_on_close",
 		relatedTabs: "mod.zendiy.open_related_tabs_after_current",
 		bookmarkMenu: "mod.zendiy.enable_bookmark_folder_action",
 		bookmarkPosition: "mod.zendiy.bookmark_position",
+		bookmarkEditorPosition: "mod.zendiy.bookmark_editor_position",
+		bookmarkEditorReference: "mod.zendiy.bookmark_editor_reference",
 	});
 	const BOOKMARK_ITEM_ID = "zendiy-add-page-to-folder";
+	const BOOKMARK_POSITION_ITEM_ID = "zendiy-bookmark-position-settings";
 	const BOOKMARK_SEPARATOR_ID = "zendiy-bookmark-folder-separator";
+	const BOOKMARK_POSITION_CHOICES = Object.freeze([
+		{ value: "top-left", label: "左上", glyph: "↖" },
+		{ value: "top-center", label: "上方居中", glyph: "↑" },
+		{ value: "top-right", label: "右上", glyph: "↗" },
+		{ value: "middle-left", label: "左侧居中", glyph: "←" },
+		{ value: "center", label: "正中央", glyph: "●" },
+		{ value: "middle-right", label: "右侧居中", glyph: "→" },
+		{ value: "bottom-left", label: "左下", glyph: "↙" },
+		{ value: "bottom-center", label: "下方居中", glyph: "↓" },
+		{ value: "bottom-right", label: "右下", glyph: "↘" },
+	]);
 
 	if (window.__zenDIYLoaded) return;
 	if (!window.gBrowser || !window.Services) {
@@ -59,9 +73,22 @@
 		}
 	}
 
+	function setStringPref(name, value) {
+		try {
+			Services.prefs.setStringPref(name, String(value));
+			return true;
+		} catch (err) {
+			warn(`保存设置失败（${name}）：`, err);
+			return false;
+		}
+	}
+
 	function isEnabled(name) {
 		return getBoolPref(name, true);
 	}
+
+	let activeBookmarkEditor = null;
+	let repositionActiveBookmarkEditor = null;
 
 	// Zen's MRU preference must be disabled while ZenDIY enforces left-tab
 	// selection. When the feature is switched off, clear the user override so
@@ -422,26 +449,23 @@
 		item.setAttribute("label", "添加网页到文件夹");
 		item.setAttribute("class", "menuitem-iconic");
 		item.setAttribute("tooltiptext", "将当前网页添加到所选书签文件夹");
-		// XUL menuitems reliably consume the image attribute. Keep the CSS
-		// fallback as well for themes that render icons through list-style-image.
 		item.setAttribute("image", getBookmarkIconDataURI());
 		item.setAttribute("style", `list-style-image: url(\"${getBookmarkIconDataURI()}\") !important;`);
 		item.hidden = true;
 		item.addEventListener("command", () => addCurrentTabToFolder(item.dataset.folderGuid, item));
 
+		const positionItem = document.createXULElement("menuitem");
+		positionItem.id = BOOKMARK_POSITION_ITEM_ID;
+		positionItem.setAttribute("label", "设置添加窗口位置…");		
+		positionItem.setAttribute("tooltiptext", "选择添加网页窗口的九宫格位置及参照区域");
+		positionItem.hidden = true;
+		positionItem.addEventListener("command", openBookmarkEditorPositionSettings);
+
 		popup.appendChild(separator);
 		popup.appendChild(item);
+		popup.appendChild(positionItem);
 
-		// Bubble phase lets Firefox's own Places context-menu handler populate
-		// popup._view before we inspect the selected result node.
 		popup.addEventListener("popupshowing", () => {
-			if (!isEnabled(PREFS.bookmarkMenu)) {
-				separator.hidden = true;
-				item.hidden = true;
-				item.disabled = true;
-				delete item.dataset.folderGuid;
-				return;
-			}
 			const triggers = [
 				popup.triggerNode,
 				PlacesUIUtils?.lastContextMenuTriggerNode,
@@ -454,22 +478,21 @@
 				folderGuid = getFolderGuid(node);
 				if (folderGuid) break;
 			}
-			if (!folderGuid) {
-				folderGuid = getFolderGuid(popup._view?.selectedNode || null);
-			}
-			const show = !!folderGuid;
+			if (!folderGuid) folderGuid = getFolderGuid(popup._view?.selectedNode || null);
 
-			separator.hidden = !show;
-			item.hidden = !show;
-			item.disabled = !show;
-			if (show) {
-				item.dataset.folderGuid = folderGuid;
-			} else {
-				delete item.dataset.folderGuid;
-			}
+			const isFolderTarget = !!folderGuid;
+			const showBookmarkAction = isFolderTarget && isEnabled(PREFS.bookmarkMenu);
+			separator.hidden = !isFolderTarget;
+			item.hidden = !showBookmarkAction;
+			item.disabled = !showBookmarkAction;
+			positionItem.hidden = !isFolderTarget;
+			positionItem.disabled = !isFolderTarget;
+
+			if (isFolderTarget) item.dataset.folderGuid = folderGuid;
+			else delete item.dataset.folderGuid;
 		}, false);
 
-		log("已添加书签文件夹右键命令。", {
+		log("已添加书签文件夹右键命令及窗口位置设置入口。", {
 			placesUtils: !!PlacesUtils,
 			placesTransactions: !!PlacesTransactions,
 			placesUIUtils: !!PlacesUIUtils,
@@ -480,6 +503,152 @@
 		const position = getStringPref(PREFS.bookmarkPosition, "end");
 		if (position === "start") return 0;
 		return PlacesUtils?.bookmarks?.DEFAULT_INDEX ?? -1;
+	}
+
+	function getBookmarkEditorPosition() {
+		const value = getStringPref(PREFS.bookmarkEditorPosition, "top-center");
+		return BOOKMARK_POSITION_CHOICES.some(choice => choice.value === value) ? value : "top-center";
+	}
+
+	function getBookmarkEditorReference() {
+		const value = getStringPref(PREFS.bookmarkEditorReference, "window");
+		return value === "web" ? "web" : "window";
+	}
+
+	function openBookmarkEditorPositionSettings() {
+		const createHTML = tag => document.createElementNS("http://www.w3.org/1999/xhtml", tag);
+		document.getElementById("zendiy-bookmark-position-settings")?.remove();
+
+		const panel = createHTML("section");
+		panel.id = "zendiy-bookmark-position-settings";
+		panel.setAttribute("role", "dialog");
+		panel.setAttribute("aria-modal", "false");
+		panel.setAttribute("aria-label", "添加窗口位置设置");
+		panel.style.cssText = [
+			"position:fixed", "z-index:2147483646", "top:50%", "left:50%", "transform:translate(-50%,-50%)",
+			"box-sizing:border-box", "width:min(360px,calc(100vw - 32px))", "padding:18px",
+			"border:1px solid var(--arrowpanel-border-color,rgba(0,0,0,.16))", "border-radius:16px",
+			"background:var(--arrowpanel-background,#fff)", "color:var(--arrowpanel-color,#202124)",
+			"box-shadow:0 14px 42px rgba(0,0,0,.28)", "font:menu", "display:flex", "flex-direction:column", "gap:13px",
+		].join(";");
+
+		const heading = createHTML("div");
+		heading.textContent = "添加窗口位置设置";
+		heading.style.cssText = "font-size:15px;font-weight:700;";
+
+		const positionLabel = createHTML("div");
+		positionLabel.textContent = "默认弹出位置（九宫格）";
+		positionLabel.style.cssText = "font-size:12px;font-weight:650;";
+
+		const grid = createHTML("div");
+		grid.setAttribute("role", "group");
+		grid.setAttribute("aria-label", "选择窗口默认位置");
+		grid.style.cssText = "display:grid;grid-template-columns:repeat(3,1fr);gap:7px;width:100%;max-width:252px;margin:0 auto;";
+
+		const gridButtons = new Map();
+		const renderGridSelection = () => {
+			const selected = getBookmarkEditorPosition();
+			for (const [value, button] of gridButtons) {
+				const active = value === selected;
+				button.setAttribute("aria-pressed", String(active));
+				button.style.background = active ? "var(--button-primary-bgcolor,#2563eb)" : "var(--button-bgcolor,rgba(127,127,127,.10))";
+				button.style.color = active ? "var(--button-primary-color,#fff)" : "var(--button-color,inherit)";
+				button.style.borderColor = active ? "transparent" : "var(--button-border-color,rgba(127,127,127,.25))";
+			}
+		};
+
+		for (const choice of BOOKMARK_POSITION_CHOICES) {
+			const button = createHTML("button");
+			button.type = "button";
+			button.title = choice.label;
+			button.setAttribute("aria-label", choice.label);
+			button.style.cssText = [
+				"height:58px", "min-width:0", "display:flex", "flex-direction:column",
+				"align-items:center", "justify-content:center", "gap:2px", "border:1px solid",
+				"border-radius:10px", "cursor:pointer", "font:inherit", "transition:background .12s,border-color .12s",
+			].join(";");
+			const glyph = createHTML("span");
+			glyph.textContent = choice.glyph;
+			glyph.style.cssText = "font-size:20px;line-height:1;";
+			const caption = createHTML("span");
+			caption.textContent = choice.label;
+			caption.style.cssText = "font-size:10px;white-space:nowrap;";
+			button.append(glyph, caption);
+			button.addEventListener("click", () => {
+				if (setStringPref(PREFS.bookmarkEditorPosition, choice.value)) {
+					renderGridSelection();
+					repositionActiveBookmarkEditor?.();
+				}
+			});
+			gridButtons.set(choice.value, button);
+			grid.appendChild(button);
+		}
+
+		const referenceLabel = createHTML("div");
+		referenceLabel.textContent = "位置参照区域";
+		referenceLabel.style.cssText = "font-size:12px;font-weight:650;margin-top:2px;";
+
+		const referenceChoices = createHTML("div");
+		referenceChoices.style.cssText = "display:grid;grid-template-columns:1fr 1fr;gap:7px;";
+		const referenceButtons = new Map();
+		const renderReferenceSelection = () => {
+			const selected = getBookmarkEditorReference();
+			for (const [value, button] of referenceButtons) {
+				const active = value === selected;
+				button.setAttribute("aria-pressed", String(active));
+				button.style.background = active ? "var(--button-primary-bgcolor,#2563eb)" : "var(--button-bgcolor,rgba(127,127,127,.10))";
+				button.style.color = active ? "var(--button-primary-color,#fff)" : "var(--button-color,inherit)";
+				button.style.borderColor = active ? "transparent" : "var(--button-border-color,rgba(127,127,127,.25))";
+			}
+		};
+		for (const choice of [
+			{ value: "web", label: "网页区域", description: "不含左侧标签栏" },
+			{ value: "window", label: "整个浏览器窗口", description: "包含左侧标签栏" },
+		]) {
+			const button = createHTML("button");
+			button.type = "button";
+			button.style.cssText = [
+				"min-height:52px", "padding:7px 8px", "display:flex", "flex-direction:column",
+				"align-items:center", "justify-content:center", "gap:3px", "border:1px solid",
+				"border-radius:10px", "cursor:pointer", "font:inherit",
+			].join(";");
+			const title = createHTML("span");
+			title.textContent = choice.label;
+			title.style.cssText = "font-size:12px;font-weight:650;";
+			const desc = createHTML("span");
+			desc.textContent = choice.description;
+			desc.style.cssText = "font-size:10px;opacity:.72;";
+			button.append(title, desc);
+			button.addEventListener("click", () => {
+				if (setStringPref(PREFS.bookmarkEditorReference, choice.value)) {
+					renderReferenceSelection();
+					repositionActiveBookmarkEditor?.();
+				}
+			});
+			referenceButtons.set(choice.value, button);
+			referenceChoices.appendChild(button);
+		}
+
+		const hint = createHTML("div");
+		hint.textContent = "选择后立即保存；打开新的添加窗口时按此位置弹出。也可随时拖动窗口。";
+		hint.style.cssText = "font-size:11px;line-height:1.5;opacity:.7;";
+
+		const footer = createHTML("div");
+		footer.style.cssText = "display:flex;justify-content:flex-end;margin-top:1px;";
+		const done = createHTML("button");
+		done.type = "button";
+		done.textContent = "完成";
+		done.style.cssText = "height:32px;padding:0 16px;border:0;border-radius:8px;background:var(--button-primary-bgcolor,#2563eb);color:var(--button-primary-color,#fff);font:inherit;font-size:12px;font-weight:650;cursor:pointer;";
+		done.addEventListener("click", () => panel.remove());
+		footer.appendChild(done);
+
+		panel.append(heading, positionLabel, grid, referenceLabel, referenceChoices, hint, footer);
+		document.documentElement.appendChild(panel);
+		renderGridSelection();
+		renderReferenceSelection();
+		panel.addEventListener("keydown", event => {
+			if (event.key === "Escape") panel.remove();
+		});
 	}
 
 	function createBookmarkTitleEditor(draft, menuItem) {
@@ -515,10 +684,19 @@
 
 		const headingTitle = createHTML("span");
 		headingTitle.textContent = "添加网页到文件夹";
+		const headingTools = createHTML("div");
+		headingTools.style.cssText = "display:flex;align-items:center;gap:9px;";
+		const positionSettingsButton = createHTML("button");
+		positionSettingsButton.type = "button";
+		positionSettingsButton.textContent = "⚙ 位置";
+		positionSettingsButton.title = "设置添加窗口默认位置";
+		positionSettingsButton.style.cssText = "height:25px;padding:0 8px;border:1px solid var(--button-border-color,rgba(127,127,127,.25));border-radius:7px;background:var(--button-bgcolor,rgba(127,127,127,.08));color:inherit;font:inherit;font-size:11px;cursor:pointer;";
+		positionSettingsButton.addEventListener("click", openBookmarkEditorPositionSettings);
 		const dragHint = createHTML("span");
 		dragHint.textContent = "⠿ 可拖动";
 		dragHint.style.cssText = "font-size:11px;font-weight:400;opacity:.5;white-space:nowrap;";
-		heading.append(headingTitle, dragHint);
+		headingTools.append(positionSettingsButton, dragHint);
+		heading.append(headingTitle, headingTools);
 
 		const destination = createHTML("div");
 		destination.textContent = `目标文件夹：${draft.folderTitle || "书签文件夹"}`;
@@ -570,29 +748,64 @@
 		dialog.append(heading, destination, fieldLabel, input, status, footer);
 		document.documentElement.appendChild(dialog);
 
-		// Place the floating card inside the selected browser's content area,
-		// rather than over the browser toolbar. Only the card itself receives
-		// pointer events; the rest of the page has no overlay above it.
+		// Position is selected through the 3x3 settings panel. The reference can
+		// be either the visible web viewport or the entire Zen browser window.
+		const positionParts = () => {
+			const value = getBookmarkEditorPosition();
+			const [row, column] = value.split("-").length === 2
+				? value.split("-")
+				: value === "center" ? ["middle", "center"] : ["top", "center"];
+			return { row, column };
+		};
+		const getReferenceArea = () => {
+			if (getBookmarkEditorReference() === "web") {
+				const rect = gBrowser.selectedBrowser?.getBoundingClientRect?.();
+				if (rect && rect.width > 0 && rect.height > 0) {
+					return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height };
+				}
+			}
+			return { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight, width: window.innerWidth, height: window.innerHeight };
+		};
 		const placeInitially = () => {
 			const panelRect = dialog.getBoundingClientRect();
-			const browserRect = gBrowser.selectedBrowser?.getBoundingClientRect?.();
-			const area = browserRect?.width > 0
-				? browserRect
-				: { left: 12, right: window.innerWidth - 12, top: 12, bottom: window.innerHeight - 12 };
-			const minLeft = Math.max(12, area.left + 12);
-			const maxLeft = Math.max(minLeft, Math.min(window.innerWidth - panelRect.width - 12, area.right - panelRect.width - 12));
-			const centeredLeft = area.left + (area.width - panelRect.width) / 2;
-			const minTop = Math.max(12, area.top + 12);
-			const maxTop = Math.max(minTop, window.innerHeight - panelRect.height - 12);
-			// Keep the existing vertical offset; center only along the horizontal axis.
-			dialog.style.left = `${Math.max(minLeft, Math.min(maxLeft, centeredLeft))}px`;
-			dialog.style.top = `${Math.min(minTop, maxTop)}px`;
+			const area = getReferenceArea();
+			const { row, column } = positionParts();
+			const margin = 16;
+			let left = column === "left"
+				? area.left + margin
+				: column === "right"
+					? area.right - panelRect.width - margin
+					: area.left + (area.width - panelRect.width) / 2;
+			let top = row === "top"
+				? area.top + margin
+				: row === "bottom"
+					? area.bottom - panelRect.height - margin
+					: area.top + (area.height - panelRect.height) / 2;
+
+			const minLeft = Math.max(8, area.left + margin);
+			const maxLeft = Math.max(minLeft, Math.min(window.innerWidth - panelRect.width - 8, area.right - panelRect.width - margin));
+			const minTop = Math.max(8, area.top + margin);
+			const maxTop = Math.max(minTop, Math.min(window.innerHeight - panelRect.height - 8, area.bottom - panelRect.height - margin));
+			left = Math.max(minLeft, Math.min(maxLeft, left));
+			top = Math.max(minTop, Math.min(maxTop, top));
+			dialog.style.left = `${left}px`;
+			dialog.style.top = `${top}px`;
+			dialog.style.right = "auto";
+			dialog.style.bottom = "auto";
+			dialog.style.transform = "none";
 		};
-		placeInitially();
+		activeBookmarkEditor = dialog;
 
 		let dragState = null;
+		let userDraggedEditor = false;		
+		repositionActiveBookmarkEditor = () => {
+			userDraggedEditor = false;
+			placeInitially();
+		};
+		placeInitially();
 		const onPointerMove = event => {
 			if (!dragState) return;
+			userDraggedEditor = true;
 			const rect = dialog.getBoundingClientRect();
 			const maxLeft = Math.max(8, window.innerWidth - rect.width - 8);
 			const maxTop = Math.max(8, window.innerHeight - rect.height - 8);
@@ -631,6 +844,11 @@
 			window.removeEventListener("resize", onResize);
 			const restoreBrowserFocus = dialog.contains(document.activeElement);
 			dialog.remove();
+			document.getElementById("zendiy-bookmark-position-settings")?.remove();
+			if (activeBookmarkEditor === dialog) {
+				activeBookmarkEditor = null;
+				repositionActiveBookmarkEditor = null;
+			}
 			if (restoreBrowserFocus) {
 				window.setTimeout(() => {
 					try { gBrowser.selectedBrowser?.focus(); } catch (_) {}
@@ -638,6 +856,10 @@
 			}
 		};
 		const onResize = () => {
+			if (!userDraggedEditor) {
+				placeInitially();
+				return;
+			}
 			const rect = dialog.getBoundingClientRect();
 			const left = Math.max(8, Math.min(window.innerWidth - rect.width - 8, rect.left));
 			const top = Math.max(8, Math.min(window.innerHeight - rect.height - 8, rect.top));
@@ -786,5 +1008,7 @@
 		bookmarkMenu: isEnabled(PREFS.bookmarkMenu),
 		bookmarkTitleEditor: "always enabled",
 		bookmarkPosition: getStringPref(PREFS.bookmarkPosition, "end"),
+		bookmarkEditorPosition: getBookmarkEditorPosition(),
+		bookmarkEditorReference: getBookmarkEditorReference(),
 	});
 })();

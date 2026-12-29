@@ -32,5 +32,65 @@
         "value": "start"
       }
     ]
+  },
+  {
+    "property": "mod.zendiy.bookmark_editor_position",
+    "label": "添加网页窗口默认位置（九宫格）",
+    "type": "dropdown",
+    "defaultValue": "top-center",
+    "options": [
+      {
+        "label": "↖ 左上",
+        "value": "top-left"
+      },
+      {
+        "label": "↑ 上方居中",
+        "value": "top-center"
+      },
+      {
+        "label": "↗ 右上",
+        "value": "top-right"
+      },
+      {
+        "label": "← 左侧居中",
+        "value": "middle-left"
+      },
+      {
+        "label": "● 正中央",
+        "value": "center"
+      },
+      {
+        "label": "→ 右侧居中",
+        "value": "middle-right"
+      },
+      {
+        "label": "↙ 左下",
+        "value": "bottom-left"
+      },
+      {
+        "label": "↓ 下方居中",
+        "value": "bottom-center"
+      },
+      {
+        "label": "↘ 右下",
+        "value": "bottom-right"
+      }
+    ]
+  },
+  {
+    "property": "mod.zendiy.bookmark_editor_reference",
+    "label": "窗口位置参照区域",
+    "type": "dropdown",
+    "defaultValue": "window",
+    "options": [
+      {
+        "label": "网页区域（不含左侧标签栏）",
+        "value": "web"
+      },
+      {
+        "label": "整个浏览器窗口（含左侧标签栏）",
+        "value": "window"
+      }
+    ]
   }
 ]
