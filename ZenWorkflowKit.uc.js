@@ -1,5 +1,5 @@
 /*
- * ZenDIY 0.2.2
+ * ZenDIY 0.2.3
  * Target: Zen Browser 1.28b / Firefox 162.x
  *
  * Features are configurable through Sine's native mod preferences page.
@@ -18,7 +18,7 @@
 	"use strict";
 
 	const MOD = "[ZenDIY]";
-	const VERSION = "0.2.2";
+	const VERSION = "0.2.3";
 	const PREF_CLOSE_MRU = "zen.tabs.select-recently-used-on-close";
 	const PREFS = Object.freeze({
 		closeLeft: "mod.zendiy.enable_left_tab_on_close",
@@ -318,13 +318,17 @@
 
 	tabContainer.addEventListener("TabOpen", onTabOpen, true);
 
-	// ---------- Preserve the source-language page title ----------
+	// ---------- Keep TWP from translating the document title ----------
 
-	// Capture the page-supplied <title> before translation extensions rewrite it.
+	// TWP (Translate Web Pages) supports both `notranslate` and
+	// `translate="no"` on the <title> element. Its own pageTranslator checks
+	// these markers before assigning a translated value to document.title.
+	// Protecting the title before TWP starts translation is more reliable than
+	// trying to recover the original value after another extension has changed it.
 	const originalPageTitles = new WeakMap();
 	const pageTitleLocations = new WeakMap();
-	const titleMutationObservers = new WeakMap();
-	const titleMutationObserverURLs = new WeakMap();
+	const titleProtectionObservers = new WeakMap();
+	const titleProtectionObserverURLs = new WeakMap();
 
 	function currentBrowserURL(browser, doc = null) {
 		return doc?.documentURI || doc?.location?.href || browser?.currentURI?.spec || "";
@@ -347,65 +351,87 @@
 		return null;
 	}
 
-	function cacheFirstOriginalTitle(browser, title, url, source) {
-		const value = String(title || "").replace(/\s+/g, " ").trim();
+	function normalizePageTitle(title) {
+		return String(title || "").replace(/\s+/g, " ").trim();
+	}
+
+	function cacheInitialPageTitle(browser, title, url, source) {
+		const value = normalizePageTitle(title);
 		if (!browser || !value || value.length > 2048) return false;
 		if (/^(?:about:blank|about:newtab)$/i.test(value)) return false;
 		const currentURL = url || currentBrowserURL(browser);
 		const previous = originalPageTitles.get(browser);
-		const sameDocument = previous?.title && (!previous.url || !currentURL || previous.url === currentURL);
-		const incomingIsEarlierDOM = source !== "DOMTitleChanged 备用捕获";
-		if (sameDocument && !(previous.source === "DOMTitleChanged 备用捕获" && incomingIsEarlierDOM)) return false;
+		if (previous?.title && (!previous.url || !currentURL || previous.url === currentURL)) return false;
 		originalPageTitles.set(browser, { title: value, url: currentURL, source });
-		log(`已缓存网页初始标题（${source}）。`, value);
+		log(`已保留网页原始标题（${source}）。`, value);
 		return true;
 	}
 
-	function getTitleTextFromDocument(doc) {
+	function getTitleElement(doc) {
 		try {
-			return doc.querySelector("head > title")?.textContent?.trim() ||
-				doc.querySelector("title")?.textContent?.trim() || "";
+			return doc?.querySelector?.("head > title") || doc?.querySelector?.("title") || null;
 		} catch (_) {
-			return "";
+			return null;
+		}
+	}
+
+	function protectTitleElement(titleElement, browser, url, source = "title element") {
+		if (!titleElement) return false;
+		try {
+			// TWP's upstream implementation explicitly checks either marker.
+			if (!titleElement.classList.contains("notranslate")) {
+				titleElement.classList.add("notranslate");
+			}
+			if (titleElement.getAttribute("translate") !== "no") {
+				titleElement.setAttribute("translate", "no");
+			}
+			const value = normalizePageTitle(titleElement.textContent);
+			if (value && !originalPageTitles.has(browser)) {
+				cacheInitialPageTitle(browser, value, url, source);
+			}
+			return true;
+		} catch (err) {
+			warn("保护网页标题不被 TWP 翻译失败：", err);
+			return false;
 		}
 	}
 
 	function titleFromMutationRecords(records, doc) {
-		// First look for a text node's previous value. This catches in-place
-		// document.title rewrites performed after the original title was parsed.
+		// If a translator changes the existing title text node, oldValue is the
+		// source-language title that existed immediately before the mutation.
 		for (const record of records) {
 			if (record.type === "characterData" && record.oldValue?.trim()) {
 				const parent = record.target?.parentElement;
-				if (parent?.closest?.("title")) return record.oldValue.trim();
+				if (parent?.closest?.("title")) return normalizePageTitle(record.oldValue);
 			}
 		}
-		// Removed title nodes can retain the source text after a translator
-		// replaces the complete <title> element.
+		// If a title element is replaced, the removed node still contains its
+		// original text and is more trustworthy than the newly inserted node.
 		for (const record of records) {
 			if (record.type !== "childList") continue;
 			for (const removed of record.removedNodes || []) {
 				const titleNode = removed.nodeType === 1
 					? (removed.localName === "title" ? removed : removed.querySelector?.("title"))
 					: (record.target?.localName === "title" ? record.target : null);
-				const candidate = String(titleNode?.textContent || "").trim();
-				if (candidate) return candidate;
+				const value = normalizePageTitle(titleNode?.textContent);
+				if (value) return value;
 			}
 		}
-		// Then inspect newly added title nodes, not the entire <head> text.
+		// For normal parser insertion, the newly created title text is original.
 		for (const record of records) {
 			if (record.type !== "childList") continue;
 			for (const added of record.addedNodes || []) {
 				const titleNode = added.nodeType === 1
 					? (added.localName === "title" ? added : added.querySelector?.("title"))
 					: (record.target?.localName === "title" ? record.target : null);
-				const candidate = String(titleNode?.textContent || "").trim();
-				if (candidate) return candidate;
+				const value = normalizePageTitle(titleNode?.textContent);
+				if (value) return value;
 			}
 		}
-		return getTitleTextFromDocument(doc);
+		return "";
 	}
 
-	function observeNewTopLevelDocument(doc, captureExistingTitle = true) {
+	function observeAndProtectPageTitle(doc, captureCurrentTitle = true) {
 		try {
 			const view = doc?.defaultView;
 			if (!view || view !== view.top || !doc.documentElement) return;
@@ -416,45 +442,63 @@
 			const MutationObserverClass = view.MutationObserver || window.MutationObserver;
 			if (!MutationObserverClass) return;
 
-			const observer = new MutationObserverClass(records => {
-				const title = titleFromMutationRecords(records, doc);
-				if (!title) return;
-				if (cacheFirstOriginalTitle(browser, title, url, "初始 title DOM")) {
-					observer.disconnect();
-					titleMutationObservers.delete(browser);
-					titleMutationObserverURLs.delete(browser);
+			// Protect a title that already exists. At document-element-inserted
+			// this is normally before TWP's document-end translation routine.
+			const existingTitle = getTitleElement(doc);
+			if (existingTitle) {
+				if (captureCurrentTitle) {
+					protectTitleElement(existingTitle, browser, url, "文档初始标题");
+				} else {
+					// Existing tabs may already have been translated before ZenDIY was
+					// loaded. Mark them for future translations, but do not mistake the
+					// current translated title for the original one.
+					try {
+						existingTitle.classList.add("notranslate");
+						existingTitle.setAttribute("translate", "no");
+					} catch (_) {}
 				}
+			}
+
+			const oldObserver = titleProtectionObservers.get(browser);
+			oldObserver?.disconnect?.();
+			const observer = new MutationObserverClass(records => {
+				const originalFromMutation = titleFromMutationRecords(records, doc);
+				if (originalFromMutation) {
+					cacheInitialPageTitle(browser, originalFromMutation, url, "标题变化前的原始文本");
+				}
+
+				const currentTitle = getTitleElement(doc);
+				if (!currentTitle) return;
+				// New/replaced title elements must also be protected, including SPA
+				// pages that replace their <title> node after initial navigation.
+				const wasProtected = currentTitle.classList.contains("notranslate") &&
+					currentTitle.getAttribute("translate") === "no";
+				protectTitleElement(currentTitle, browser, url, "新建或更新的 title 元素");
+				if (wasProtected && originalFromMutation) return;
 			});
+
 			observer.observe(doc.documentElement, {
 				subtree: true,
 				childList: true,
 				characterData: true,
 				characterDataOldValue: true,
 			});
-			titleMutationObservers.get(browser)?.disconnect?.();
-			titleMutationObservers.set(browser, observer);
-			titleMutationObserverURLs.set(browser, url);
-
-			// Capture a title already present at observer installation as fallback.
-			const existingTitle = getTitleTextFromDocument(doc);
-			if (existingTitle && cacheFirstOriginalTitle(browser, existingTitle, url, "document-element-inserted")) {
-				observer.disconnect();
-				titleMutationObservers.delete(browser);
-			}
+			titleProtectionObservers.set(browser, observer);
+			titleProtectionObserverURLs.set(browser, url);
 		} catch (err) {
-			warn("安装网页初始标题观察器失败：", err);
+			warn("安装 TWP 标题保护观察器失败：", err);
 		}
 	}
 
 	const documentElementObserver = {
 		observe(subject, topic) {
-			if (topic === "document-element-inserted") observeNewTopLevelDocument(subject);
+			if (topic === "document-element-inserted") observeAndProtectPageTitle(subject, true);
 		},
 	};
 	try {
 		Services.obs.addObserver(documentElementObserver, "document-element-inserted");
 	} catch (err) {
-		warn("注册 document-element-inserted 观察器失败：", err);
+		warn("注册网页标题保护观察器失败：", err);
 	}
 
 	const pageTitleProgressListener = {
@@ -465,11 +509,11 @@
 				if (typeof sameDocumentFlag === "number" && (flags & sameDocumentFlag)) return;
 			} catch (_) {}
 			const nextURL = location?.spec || browser?.currentURI?.spec || "";
-			const observerURL = titleMutationObserverURLs.get(browser);
+			const observerURL = titleProtectionObserverURLs.get(browser);
 			if (observerURL && nextURL && observerURL !== nextURL) {
-				titleMutationObservers.get(browser)?.disconnect?.();
-				titleMutationObservers.delete(browser);
-				titleMutationObserverURLs.delete(browser);
+				titleProtectionObservers.get(browser)?.disconnect?.();
+				titleProtectionObservers.delete(browser);
+				titleProtectionObserverURLs.delete(browser);
 			}
 			const cached = originalPageTitles.get(browser);
 			if (!cached?.url || !nextURL || cached.url !== nextURL) originalPageTitles.delete(browser);
@@ -477,27 +521,16 @@
 		},
 	};
 
-	function onDOMTitleChanged(event) {
-		const browser = event.target?.localName === "browser"
-			? event.target
-			: event.target?.closest?.("browser");
-		if (!browser) return;
-		const value = String(browser.contentTitle || "").trim();
-		const url = currentBrowserURL(browser) || pageTitleLocations.get(browser) || "";
-		cacheFirstOriginalTitle(browser, value, url, "DOMTitleChanged 备用捕获");
-	}
-
 	try {
 		gBrowser.addTabsProgressListener(pageTitleProgressListener);
-		gBrowser.addEventListener("DOMTitleChanged", onDOMTitleChanged, true);
-		// Existing documents may already be translated. Attach an observer but
-		// do not cache their current title immediately; if auto-translation changes
-		// it afterwards, MutationRecord.oldValue can still recover the source title.
+		// Existing documents may already have been translated. Protect their
+		// title from the next TWP run, but require a reload to restore original
+		// text when a previous translation has already replaced it.
 		for (const browser of gBrowser.browsers || []) {
-			if (browser.contentDocument) observeNewTopLevelDocument(browser.contentDocument, false);
+			if (browser.contentDocument) observeAndProtectPageTitle(browser.contentDocument, false);
 		}
 	} catch (err) {
-		warn("无法注册原始网页标题监听：", err);
+		warn("无法注册 TWP 网页标题保护：", err);
 	}
 
 	// ---------- Bookmark folder context-menu command ----------
@@ -849,12 +882,16 @@
 	function getOriginalBookmarkTitle(browser, tab, uri) {
 		const currentURL = uri?.spec || browser?.currentURI?.spec || "";
 		const cached = originalPageTitles.get(browser);
-		// A title captured from the first source-document mutation must take
-		// precedence over metadata and contentTitle, both of which translators
-		// may rewrite.
+		// The document title is marked `notranslate` for TWP, so it should remain
+		// the source-language title. Prefer the early cache, then the protected
+		// title element, then metadata/browser fallbacks.
 		if (cached?.title && (!cached.url || !currentURL || cached.url === currentURL)) {
 			return cached.title;
 		}
+		try {
+			const title = normalizePageTitle(getTitleElement(browser?.contentDocument)?.textContent);
+			if (title) return title;
+		} catch (_) {}
 		const metadataTitle = readOriginalMetadataTitle(browser);
 		if (metadataTitle) return metadataTitle;
 		return String(browser?.contentTitle || tab?.getAttribute("label") || currentURL).trim() || currentURL;
@@ -907,6 +944,7 @@
 		relatedTabsAfterSource: isEnabled(PREFS.relatedTabs),
 		bookmarkMenu: isEnabled(PREFS.bookmarkMenu),
 		bookmarkTitleEditor: "always enabled",
+		twpTitleProtection: "<title> notranslate + translate=no",
 		bookmarkPosition: getStringPref(PREFS.bookmarkPosition, "end"),
 	});
 })();
