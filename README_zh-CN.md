@@ -1,12 +1,12 @@
-# ZenDIY 0.2.5
+# ZenDIY 0.2.6
 
 ## 本版修复
 
-1. 修正网页标题保护模块的加载路径。之前主脚本错误地使用 `chrome://userscripts/content/`，该地址映射到 `chrome/JS/`；但 Sine 安装的模组实际位于 `chrome/sine-mods/`。现在改为从 Sine 自身的内容映射加载：
-   `chrome://sine/content/ZenDIY/ZenDIYTitleGuardChild.sys.mjs`。
-2. 主脚本正式命名为 `ZenDIY.uc.js`，标题保护模块命名为 `ZenDIYTitleGuardChild.sys.mjs`。所有运行文件统一使用 ZenDIY 名称。
-3. 新增设置「添加网页时使用原标题名称（不使用翻译后的）」，默认开启。开启时内容进程会给网页 `<title>` 添加 `notranslate` 和 `translate="no"`；关闭时不添加标记，TWP 可以正常翻译标题。正文翻译不受影响。
-4. 设置更改后请重新加载网页；已加载的页面不会自动补做或撤销标题保护。
+1. 0.2.5 仅监听 `document-element-inserted`，没有捕获当前 HTML 文档初始化时使用的关键通知。0.2.6 同时监听 `initial-document-element-inserted` 和 `document-element-inserted`。
+2. 将 Actor 名称升级为 `ZenDIYTitleGuardV026`，避免旧版本已注册的 Actor 名称在当前浏览器会话中阻止新版本加载。
+3. 内容进程模块增加三阶段诊断日志：Actor 实例化、接收文档通知、成功给 `<title>` 写入标记。
+4. 标题观察器改为监视 `<head>` 子树变化，以捕获标题元素的插入、替换及内部节点变化。
+5. 保留设置「添加网页时使用原标题名称（不使用翻译后的）」。默认开启；关闭时不添加排除标记。
 
 ## 文件结构
 
@@ -21,54 +21,27 @@ chrome/sine-mods/ZenDIY/
   assets/
 ```
 
-`chrome/JS/` 是 Sine 引擎及 userChrome 脚本的目录，不是本模组附加文件的目标目录。Sine 的 `chrome.manifest` 映射 `content sine ../sine-mods/`，所以附属模块应从 `chrome://sine/content/` 加载。不要手动把模组文件复制到 `chrome/JS/`。
+主脚本从以下地址加载内容进程模块：
 
-## 安装 / 从旧版迁移
+`chrome://sine/content/ZenDIY/ZenDIYTitleGuardChild.sys.mjs`
 
-本版将 Sine 内部 ID 统一改为 `ZenDIY`，因此不建议直接覆盖旧安装。请按以下顺序迁移：
+## 更新方法
 
-1. 在 Zen 设置 → Sine Mods 中移除旧的 ZenDIY 安装。
-2. 将本版 ZIP 中的全部文件更新到 GitHub 仓库根目录。
-3. 在 Sine 中重新添加同一个 GitHub 仓库并安装。
-4. 完全退出 Zen 后重新启动。
-5. 确认文件位于 `chrome/sine-mods/ZenDIY/`，其中包含 `ZenDIY.uc.js` 和 `ZenDIYTitleGuardChild.sys.mjs`。
-6. 重新加载一个尚未翻译的英文网页，再使用 TWP 翻译正文。
+1. 在 Sine 中更新 ZenDIY 文件，确保 `ZenDIY.uc.js` 和 `ZenDIYTitleGuardChild.sys.mjs` 两个文件都在模组目录中。
+2. 完全退出所有 Zen 进程，再重新启动，确保新的 Actor 注册名称生效。
+3. 打开一个尚未翻译的 HTTP/HTTPS 网页，再使用 TWP 翻译正文。
+4. 在网页 F12 控制台检查 `document.querySelector('title')` 的 `class`、`translate` 和 `data-zendiy-title-guard` 属性。
 
-书签、标签行为使用的偏好键仍为 `mod.zendiy.*`，不会因为这次文件改名而改变。
+## 诊断日志
 
-## 验证模块 URL
+在浏览器控制台（Ctrl+Shift+J）中筛选 `[ZenDIY][TitleGuard]`，正常情况下应出现：
 
-在浏览器控制台执行：
+- `内容进程 Actor 已实例化。`
+- `收到文档观察通知`，其中 topic 应至少出现 `initial-document-element-inserted`。
+- `已开始监视网页标题`。
+- `已给网页 <title> 添加排除标记`。
 
-```javascript
-(await (async () => {
-  const url = "chrome://sine/content/ZenDIY/ZenDIYTitleGuardChild.sys.mjs";
-  const response = await fetch(url);
-  const source = await response.text();
-  return { status: response.status, ok: response.ok, length: source.length, hasActor: source.includes("ZenDIYTitleGuardChild") };
-})())
-```
-
-预期 `status: 200`、`ok: true`、`hasActor: true`。此检查只确认模块文件可读取，不单独证明 Actor 已执行。
-
-## 验证网页标题标记
-
-在目标网页按 F12 打开开发者工具，确认 Console 执行上下文为当前网页，再执行：
-
-```javascript
-(() => {
-  const title = document.querySelector("title");
-  return {
-    pageURL: location.href,
-    pageTitle: document.title,
-    class: title?.className,
-    translate: title?.getAttribute("translate"),
-    guard: title?.getAttribute("data-zendiy-title-guard")
-  };
-})()
-```
-
-原标题选项开启时，预期 `class` 包含 `notranslate`、`translate` 为 `no`、`guard` 为 `active`，而网页标题保持原文。
+如果只出现主脚本的「已注册」日志，但完全没有上述内容进程日志，说明 Actor 没有被文档通知触发；如果收到通知但没有写入标记，则检查同一日志后的警告和错误。
 
 ## 设置项
 
@@ -76,8 +49,8 @@ chrome/sine-mods/ZenDIY/
 - 在当前标签右侧（下方）打开新标签页。
 - 显示「添加网页到文件夹」右键菜单。
 - 新书签在目标文件夹中的位置：底部 / 顶部。
-- 添加网页时使用原标题名称（不使用翻译后的）：默认开启。开启时 TWP 正文照常翻译，但标题不翻译。
+- 添加网页时使用原标题名称（不使用翻译后的）：默认开启。
 
-## 兼容性说明
+## 兼容性
 
-目标环境：Zen 1.28b / Firefox 162.x。脚本使用 Gecko 特权接口，Zen/Sine 更新后内部接口可能变化。语法检查不等于本机实测。
+目标环境：Zen 1.28b / Firefox 162.0.2。该版本有针对性修正，但仍需在实际浏览器中验证。语法检查不等于实机测试。

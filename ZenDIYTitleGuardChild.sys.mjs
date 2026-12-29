@@ -1,35 +1,49 @@
 /*
- * ZenDIY 0.2.5 - TWP title guard for Gecko content processes.
+ * ZenDIY 0.2.6 - TWP title guard for Gecko content processes.
  *
- * A JSProcessActor is used instead of a JSWindowActor because the
- * "document-element-inserted" notification has a Document subject. Gecko's
- * JSWindowActor observer registration only accepts notifications whose
- * subject identifies a window; JSProcessActorChild observers are invoked for
- * content-process notifications regardless of the subject type.
+ * 0.2.5 listened only to "document-element-inserted". Gecko's initial HTML
+ * parser notification for a newly created Document root is
+ * "initial-document-element-inserted". We now subscribe to both topics and
+ * log each stage so a failed actor can be diagnosed without guessing.
  */
 
-const TITLE_SELECTOR = "head > title, title";
+const LOG_PREFIX = "[ZenDIY][TitleGuard]";
 const USE_ORIGINAL_TITLE_PREF = "mod.zendiy.bookmark_use_original_title";
+const GUARD_ATTRIBUTE = "data-zendiy-title-guard";
+const documentStates = new WeakMap();
+const OBSERVED_TOPICS = new Set([
+	"initial-document-element-inserted",
+	"document-element-inserted",
+]);
 
 const Services = ChromeUtils.importESModule("resource://gre/modules/Services.sys.mjs").Services;
+
+function log(...args) {
+	console.info(LOG_PREFIX, ...args);
+}
+
+function warn(...args) {
+	console.warn(LOG_PREFIX, ...args);
+}
 
 function shouldProtectTitle() {
 	try {
 		return Services.prefs.getBoolPref(USE_ORIGINAL_TITLE_PREF, true);
-	} catch (_) {
+	} catch (error) {
+		warn("读取原标题设置失败，按开启处理：", error);
 		return true;
 	}
 }
-const GUARD_ATTRIBUTE = "data-zendiy-title-guard";
-const documentStates = new WeakMap();
 
 function isTopLevelHTTPDocument(doc) {
 	try {
 		if (!doc || doc.nodeType !== 9) return false;
 		const view = doc.defaultView;
-		if (!view || view !== view.top) return false;
+		if (!view) return false;
+		if (view !== view.top) return false;
 		return /^https?:$/.test(view.location.protocol || "");
-	} catch (_) {
+	} catch (error) {
+		warn("判断网页文档类型失败：", error);
 		return false;
 	}
 }
@@ -37,37 +51,48 @@ function isTopLevelHTTPDocument(doc) {
 function protectTitle(doc) {
 	if (!shouldProtectTitle()) return false;
 	try {
-		const title = doc.querySelector(TITLE_SELECTOR);
+		const title = doc.querySelector("head > title, title");
 		if (!title) return false;
+		let changed = false;
 		if (!title.classList.contains("notranslate")) {
 			title.classList.add("notranslate");
+			changed = true;
 		}
 		if (title.getAttribute("translate") !== "no") {
 			title.setAttribute("translate", "no");
+			changed = true;
 		}
 		if (title.getAttribute(GUARD_ATTRIBUTE) !== "active") {
 			title.setAttribute(GUARD_ATTRIBUTE, "active");
-			console.info("[ZenDIY][TitleGuard] 已保护网页标题：", doc.location?.href || "");
+			changed = true;
+		}
+		if (changed) {
+			log("已给网页 <title> 添加排除标记：", doc.documentURI || doc.URL || "");
 		}
 		return true;
-	} catch (_) {
+	} catch (error) {
+		warn("写入网页标题排除标记失败：", error);
 		return false;
 	}
 }
 
 function watchDocument(doc) {
-	if (!isTopLevelHTTPDocument(doc) || documentStates.has(doc)) return;
+	if (!isTopLevelHTTPDocument(doc)) {
+		return;
+	}
+	if (documentStates.has(doc)) {
+		protectTitle(doc);
+		return;
+	}
 
 	const view = doc.defaultView;
 	const MutationObserverClass = view?.MutationObserver;
-	if (!MutationObserverClass) return;
+	if (!MutationObserverClass) {
+		warn("当前网页没有可用的 MutationObserver：", doc.documentURI || "");
+		return;
+	}
 
-	const state = {
-		doc,
-		head: null,
-		rootObserver: null,
-		headObserver: null,
-	};
+	const state = { head: null, rootObserver: null, headObserver: null };
 	documentStates.set(doc, state);
 
 	const attachHeadObserver = () => {
@@ -80,29 +105,37 @@ function watchDocument(doc) {
 			state.headObserver?.disconnect();
 			state.head = head;
 			state.headObserver = new MutationObserverClass(() => protectTitle(doc));
-			state.headObserver.observe(head, { childList: true });
+			state.headObserver.observe(head, { childList: true, subtree: true });
 		}
 		protectTitle(doc);
 	};
 
-	// document-element-inserted fires when <html> is created, often before
-	// <head> and <title> have been parsed. Watch only the direct children of
-	// <html> to detect a newly created/replaced <head>, then watch that head
-	// for title insertion/replacement. This avoids a whole-document observer.
 	const root = doc.documentElement;
 	if (root) {
 		state.rootObserver = new MutationObserverClass(attachHeadObserver);
 		state.rootObserver.observe(root, { childList: true });
 	}
 	attachHeadObserver();
+	log("已开始监视网页标题：", doc.documentURI || doc.URL || "");
 }
 
-export class ZenDIYTitleGuardChild extends JSProcessActorChild {
-	observe(subject, topic) {
-		if (topic !== "document-element-inserted") return;
-		// For this topic Gecko supplies the Document itself as the subject.
-		// The process actor runs in the same content process as that DOM, so
-		// these mutations are local and do not cross the Fission process boundary.
+export class ZenDIYTitleGuardV026Child extends JSProcessActorChild {
+	constructor() {
+		super();
+		log("内容进程 Actor 已实例化。");
+	}
+
+	actorCreated() {
+		log("内容进程 Actor 已完成初始化。");
+	}
+
+	observe(subject, topic, data) {
+		if (!OBSERVED_TOPICS.has(topic)) return;
+		log("收到文档观察通知：", {
+			topic,
+			nodeType: subject?.nodeType ?? null,
+			url: subject?.documentURI || subject?.URL || "",
+		});
 		watchDocument(subject);
 	}
 }

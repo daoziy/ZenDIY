@@ -18,7 +18,7 @@
 	"use strict";
 
 	const MOD = "[ZenDIY]";
-	const VERSION = "0.2.5";
+	const VERSION = "0.2.6";
 	const PREF_CLOSE_MRU = "zen.tabs.select-recently-used-on-close";
 	const PREFS = Object.freeze({
 		closeLeft: "mod.zendiy.enable_left_tab_on_close",
@@ -326,7 +326,7 @@
 	// reliably modify the page DOM. A JSProcessActorChild observes
 	// document-element-inserted inside each content process and marks <title>
 	// before TWP's document_end content script translates the page.
-	const TITLE_GUARD_ACTOR = "ZenDIYTitleGuard";
+	const TITLE_GUARD_ACTOR = "ZenDIYTitleGuardV026";
 	const TITLE_GUARD_MODULE = "chrome://sine/content/ZenDIY/ZenDIYTitleGuardChild.sys.mjs";
 
 	function registerTitleGuardActor() {
@@ -338,11 +338,21 @@
 			ChromeUtils.registerProcessActor(TITLE_GUARD_ACTOR, {
 				child: {
 					esModuleURI: TITLE_GUARD_MODULE,
-					observers: ["document-element-inserted"],
+					// initial-document-element-inserted is the Document-level
+					// notification fired by Gecko when the initial root element
+					// is created. Keep document-element-inserted as a fallback.
+					observers: [
+						"initial-document-element-inserted",
+						"document-element-inserted",
+					],
 				},
 				includeParent: false,
 			});
-			log("已注册网页内容进程标题保护器。", TITLE_GUARD_MODULE);
+			log("已注册网页内容进程标题保护器。", {
+				actor: TITLE_GUARD_ACTOR,
+				module: TITLE_GUARD_MODULE,
+				observers: ["initial-document-element-inserted", "document-element-inserted"],
+			});
 		} catch (err) {
 			const message = String(err?.message || err);
 			if (/already registered|already exists|duplicate/i.test(message)) {
