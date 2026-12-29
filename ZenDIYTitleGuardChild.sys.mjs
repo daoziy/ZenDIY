@@ -1,5 +1,5 @@
 /*
- * ZenDIY 0.2.4 - TWP title guard for Gecko content processes.
+ * ZenDIY 0.2.5 - TWP title guard for Gecko content processes.
  *
  * A JSProcessActor is used instead of a JSWindowActor because the
  * "document-element-inserted" notification has a Document subject. Gecko's
@@ -9,6 +9,17 @@
  */
 
 const TITLE_SELECTOR = "head > title, title";
+const USE_ORIGINAL_TITLE_PREF = "mod.zendiy.bookmark_use_original_title";
+
+const Services = ChromeUtils.importESModule("resource://gre/modules/Services.sys.mjs").Services;
+
+function shouldProtectTitle() {
+	try {
+		return Services.prefs.getBoolPref(USE_ORIGINAL_TITLE_PREF, true);
+	} catch (_) {
+		return true;
+	}
+}
 const GUARD_ATTRIBUTE = "data-zendiy-title-guard";
 const documentStates = new WeakMap();
 
@@ -24,6 +35,7 @@ function isTopLevelHTTPDocument(doc) {
 }
 
 function protectTitle(doc) {
+	if (!shouldProtectTitle()) return false;
 	try {
 		const title = doc.querySelector(TITLE_SELECTOR);
 		if (!title) return false;
@@ -35,6 +47,7 @@ function protectTitle(doc) {
 		}
 		if (title.getAttribute(GUARD_ATTRIBUTE) !== "active") {
 			title.setAttribute(GUARD_ATTRIBUTE, "active");
+			console.info("[ZenDIY][TitleGuard] 已保护网页标题：", doc.location?.href || "");
 		}
 		return true;
 	} catch (_) {

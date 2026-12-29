@@ -1,17 +1,17 @@
 {
-	"id": "Zen Workflow Kit",
+	"id": "ZenDIY",
 	"homepage": "",
 	"author": "Local customization",
 	"name": "ZenDIY",
-	"description": "Zen 浏览器个人定制：标签行为、快速书签收藏，以及在网页内容进程保护 TWP 原始标题",
-	"version": "0.2.4",
+	"description": "Zen 浏览器个人定制：标签行为、快速书签收藏，以及可选的 TWP 网页标题保护",
+	"version": "0.2.5",
 	"createdAt": "2026-12-27",
 	"updatedAt": "2026-12-29",
 	"readme": "README_zh-CN.md",
 	"scripts": {
-		"ZenWorkflowKit.uc.js": {
+		"ZenDIY.uc.js": {
 			"name": "ZenDIY Core",
-			"description": "ZenDIY 核心脚本：标签行为、快速书签及 Gecko 内容进程 TWP 标题保护注册器",
+			"description": "ZenDIY 核心脚本：标签行为、快速书签及 TWP 标题保护注册器",
 			"include": [
 				"chrome://browser/content/browser.xhtml"
 			]
