@@ -1,24 +1,47 @@
-# ZenDIY 0.2.3
+# ZenDIY 0.2.4
 
 Zen 浏览器个人定制模组，目标环境为 Zen 1.28b / Firefox 162.x，由 Sine 加载。
 
-## 本次更新：TWP 标题保护
+## 本次更新：修复 TWP 标题保护（JSProcessActor 内容进程方案）
 
-此前通过 `MutationObserver` 在网页标题被翻译后尝试恢复原文，但 TWP 的标题翻译可能在通用观察器成功捕获原文之前完成，因此该方案并不可靠。
+0.2.3 的实现从浏览器父进程观察并尝试修改网页 DOM。在 Zen/Firefox 的 Fission 多进程环境中，网页 DOM 位于内容进程；父进程的 `document-element-inserted` 观察器不会可靠收到内容进程的文档对象，因此旧版没有把标记写入真实网页的 `<title>`。
 
-0.2.3 改为使用 TWP 自己支持的排除标记。在网页加载早期，ZenDIY 会给顶层网页的 `<title>` 元素添加：
+0.2.4 改为使用 Firefox 的 `JSProcessActorChild`：
 
-```html
-<title class="notranslate" translate="no">原始网页标题</title>
+- 主脚本在浏览器父进程注册 `ZenDIYTitleGuard` 进程 Actor。
+- 新增 `ZenDIYTitleGuardChild.sys.mjs`，由 Gecko 在网页所在的内容进程执行。
+- 在内容进程监听 `document-element-inserted`，收到真正的 `Document` 对象后直接修改本地 DOM。
+- `<title>` 出现后立即添加 `class="notranslate"`、`translate="no"` 和诊断属性 `data-zendiy-title-guard="active"`。
+- 如果网站替换整个 `<head>` 或 `<title>`，观察器会重新找到新标题并添加标记。
+- 观察器只监视 `<html>` 的直接子节点和 `<head>` 的直接子节点，不扫描整张网页的所有 DOM 变化。
+
+使用 JSProcessActor 而不是 JSWindowActor 是有原因的：`document-element-inserted` 通知传递的是 `Document`，而 JSWindowActor 的 observer 注册要求通知 subject 能对应到 Window；JSProcessActorChild 的 observer 则可以接收内容进程中的该通知。Firefox 的 JSActors 文档明确区分了这两种行为。
+
+TWP 10.2.1.0 的 Firefox manifest 将 `pageTranslator.js` 放在 `document_end` 阶段；TWP 标题翻译逻辑会检查 `<title>` 是否包含 `notranslate` 或 `translate="no"`。本版在 HTML 解析早期完成标记，目标是让 TWP 跳过标题翻译，正文仍照常翻译。
+
+**关键：新增文件必须安装到正确位置。** `ZenDIYTitleGuardChild.sys.mjs` 必须与 `ZenWorkflowKit.uc.js` 一起放在用户配置文件的 `chrome/JS/` 目录。用户的 `chrome.manifest` 中 `content userscripts ../JS/` 将该目录映射为 `chrome://userscripts/content/`。如果 Sine 更新后没有自动把这个额外资源文件复制到 `chrome/JS/`，需要手动复制；仅更新 `.uc.js` 不够。
+
+## 如何验证标题标记
+
+请按 F12 打开**当前网页的开发者工具**，切换到 Console，并确认执行上下文是当前网页，而不是 `browser.xhtml`。之前在独立浏览器控制台看到的 `<global>: ChromeWindow chrome://browser/content/browser.xhtml` 表示 `document` 指向浏览器界面，不是网页 DOM。
+
+在重新加载过的英文网页执行：
+
+```javascript
+(() => {
+  const title = document.querySelector("title");
+  return {
+    pageTitle: document.title,
+    class: title?.className,
+    translate: title?.getAttribute("translate"),
+    guard: title?.getAttribute("data-zendiy-title-guard"),
+  };
+})()
 ```
 
-TWP 的 `translatePageTitle()` 在翻译标题前明确检查 `title.classList.contains("notranslate")` 和 `title.getAttribute("translate") === "no"`；任意一个成立就跳过标题翻译。该机制来自 TWP 上游合并的 PR #148：
+预期：`class` 包含 `notranslate`，`translate` 为 `no`，`guard` 为 `active`。随后使用 TWP 翻译正文，`document.title` 应保持原文。
 
-https://github.com/FilipePS/Traduzir-paginas-web/pull/148
-
-因此，网页正文仍会正常翻译，但浏览器标签标题保持原文，ZenDIY 的书签标题编辑框也会默认取得原始标题。
-
-**重要：** 更新模组后，请重新加载已经打开的网页。对于在 ZenDIY 启动之前就已经被 TWP 翻译过的标题，浏览器无法保证从已被替换的文本中反推出原文；重新加载后，ZenDIY 会在页面加载早期保护 `<title>`。
+如果没有这些值，请在浏览器控制台（Ctrl+Shift+J）搜索 `[ZenDIY]`，检查是否显示“已注册网页内容进程标题保护器”，以及是否有无法加载 `.sys.mjs` 的错误。
 
 ## 功能
 
@@ -30,7 +53,7 @@ https://github.com/FilipePS/Traduzir-paginas-web/pull/148
 - 在书签文件夹上右键，选择“添加网页到文件夹”。
 - 每次收藏前均显示标题编辑窗口；成功后窗口直接关闭，不显示成功提示。
 - 新书签默认添加到目标文件夹底部，可在设置中改为顶部。
-- 对 TWP 的网页标题翻译进行兼容保护：正文照常翻译，`<title>` 保持原文。
+- TWP 标题保护通过内容进程 JSProcessActor 实现：正文照常翻译，网页 `<title>` 保持原文。
 
 ## 设置
 
@@ -45,22 +68,22 @@ Zen 设置 → Sine Mods → ZenDIY。
 
 标题编辑窗口始终启用，不再提供开关。
 
-## 关于置顶标签
-
-Firefox/Zen 将置顶标签放在单独的连续区域中。为了让置顶标签打开的新网页仍位于置顶区并紧跟来源标签，ZenDIY 会先将新标签置顶，再移动到来源标签右侧。
-
 ## 更新方法
 
-将 `theme.json`、`preferences.json`、`ZenWorkflowKit.uc.js`、本 README、`README-Localization-Notes.md` 和 `assets/` 更新到原 GitHub 仓库根目录。保留原 Sine 模组 ID 和脚本文件名。Sine 更新后完全退出并重启 Zen。
+将以下文件更新到原 GitHub 仓库根目录：
 
-更新后请重新加载已经打开的网页，确保新的标题保护标记在 TWP 翻译前生效。
+- `theme.json`
+- `preferences.json`
+- `ZenWorkflowKit.uc.js`
+- `ZenDIYTitleGuardChild.sys.mjs`（新增）
+- `README_zh-CN.md`
+- `README-Localization-Notes.md`
+- `assets/`
+
+更新后在 Sine 中刷新 ZenDIY，然后完全退出并重启 Zen。重启后检查配置文件 `chrome/JS/ZenDIYTitleGuardChild.sys.mjs` 是否实际存在。如果不存在，请把 ZIP 中同名文件手动复制到该目录。然后重新加载英文网页再测试。
 
 ## 兼容性
 
-目标环境为 Zen 1.28b / Firefox 162.x。使用 Zen 文件夹接口、Firefox `gBrowser` 标签移动接口和 Places 书签服务；浏览器升级后可能需要适配。TWP 标题保护依据其公开源码中的 `notranslate` / `translate="no"` 判断实现。其他翻译扩展未必支持相同标记。
+目标环境为 Zen 1.28b / Firefox 162.x。使用 `ChromeUtils.registerProcessActor`、`JSProcessActorChild` 和内容进程 `document-element-inserted` 通知。TWP 兼容逻辑依据其公开源码中的 `notranslate` / `translate="no"` 判断实现。
 
-此脚本运行于浏览器特权环境，只应从可信仓库安装。
-
-## 排错
-
-打开浏览器控制台（Ctrl+Shift+J），搜索 `[ZenDIY]`。新页面加载时应能看到“已保留网页原始标题”日志。若 TWP 仍然翻译标题，请检查对应网页的 `<title>` 是否同时具有 `class="notranslate"` 和 `translate="no"`。
+这是浏览器特权模组，只应从可信仓库安装。Zen 或 Firefox 更新后，内部接口可能变化。

@@ -1,5 +1,5 @@
 /*
- * ZenDIY 0.2.3
+ * ZenDIY 0.2.4
  * Target: Zen Browser 1.28b / Firefox 162.x
  *
  * Features are configurable through Sine's native mod preferences page.
@@ -18,7 +18,7 @@
 	"use strict";
 
 	const MOD = "[ZenDIY]";
-	const VERSION = "0.2.3";
+	const VERSION = "0.2.4";
 	const PREF_CLOSE_MRU = "zen.tabs.select-recently-used-on-close";
 	const PREFS = Object.freeze({
 		closeLeft: "mod.zendiy.enable_left_tab_on_close",
@@ -318,220 +318,41 @@
 
 	tabContainer.addEventListener("TabOpen", onTabOpen, true);
 
-	// ---------- Keep TWP from translating the document title ----------
+	// ---------- Protect TWP page titles in the content process ----------
 
-	// TWP (Translate Web Pages) supports both `notranslate` and
-	// `translate="no"` on the <title> element. Its own pageTranslator checks
-	// these markers before assigning a translated value to document.title.
-	// Protecting the title before TWP starts translation is more reliable than
-	// trying to recover the original value after another extension has changed it.
-	const originalPageTitles = new WeakMap();
-	const pageTitleLocations = new WeakMap();
-	const titleProtectionObservers = new WeakMap();
-	const titleProtectionObserverURLs = new WeakMap();
+	// This script runs in the browser (parent) process. Fission web content
+	// lives in content processes, so a parent-process document observer cannot
+	// reliably modify the page DOM. A JSProcessActorChild observes
+	// document-element-inserted inside each content process and marks <title>
+	// before TWP's document_end content script translates the page.
+	const TITLE_GUARD_ACTOR = "ZenDIYTitleGuard";
+	const TITLE_GUARD_MODULE = "chrome://userscripts/content/ZenDIYTitleGuardChild.sys.mjs";
 
-	function currentBrowserURL(browser, doc = null) {
-		return doc?.documentURI || doc?.location?.href || browser?.currentURI?.spec || "";
-	}
-
-	function findBrowserForDocument(doc) {
+	function registerTitleGuardActor() {
 		try {
-			const direct = gBrowser.getBrowserForDocument?.(doc);
-			if (direct) return direct;
-		} catch (_) {}
-		try {
-			const embedder = doc?.defaultView?.browsingContext?.top?.embedderElement;
-			if (embedder?.localName === "browser") return embedder;
-		} catch (_) {}
-		for (const browser of gBrowser.browsers || []) {
-			try {
-				if (browser.contentDocument === doc) return browser;
-			} catch (_) {}
-		}
-		return null;
-	}
-
-	function normalizePageTitle(title) {
-		return String(title || "").replace(/\s+/g, " ").trim();
-	}
-
-	function cacheInitialPageTitle(browser, title, url, source) {
-		const value = normalizePageTitle(title);
-		if (!browser || !value || value.length > 2048) return false;
-		if (/^(?:about:blank|about:newtab)$/i.test(value)) return false;
-		const currentURL = url || currentBrowserURL(browser);
-		const previous = originalPageTitles.get(browser);
-		if (previous?.title && (!previous.url || !currentURL || previous.url === currentURL)) return false;
-		originalPageTitles.set(browser, { title: value, url: currentURL, source });
-		log(`已保留网页原始标题（${source}）。`, value);
-		return true;
-	}
-
-	function getTitleElement(doc) {
-		try {
-			return doc?.querySelector?.("head > title") || doc?.querySelector?.("title") || null;
-		} catch (_) {
-			return null;
-		}
-	}
-
-	function protectTitleElement(titleElement, browser, url, source = "title element") {
-		if (!titleElement) return false;
-		try {
-			// TWP's upstream implementation explicitly checks either marker.
-			if (!titleElement.classList.contains("notranslate")) {
-				titleElement.classList.add("notranslate");
+			if (typeof ChromeUtils?.registerProcessActor !== "function") {
+				warn("当前 Firefox/Zen 不支持 JSProcessActor，无法在网页内容进程保护 TWP 标题。");
+				return;
 			}
-			if (titleElement.getAttribute("translate") !== "no") {
-				titleElement.setAttribute("translate", "no");
-			}
-			const value = normalizePageTitle(titleElement.textContent);
-			if (value && !originalPageTitles.has(browser)) {
-				cacheInitialPageTitle(browser, value, url, source);
-			}
-			return true;
-		} catch (err) {
-			warn("保护网页标题不被 TWP 翻译失败：", err);
-			return false;
-		}
-	}
-
-	function titleFromMutationRecords(records, doc) {
-		// If a translator changes the existing title text node, oldValue is the
-		// source-language title that existed immediately before the mutation.
-		for (const record of records) {
-			if (record.type === "characterData" && record.oldValue?.trim()) {
-				const parent = record.target?.parentElement;
-				if (parent?.closest?.("title")) return normalizePageTitle(record.oldValue);
-			}
-		}
-		// If a title element is replaced, the removed node still contains its
-		// original text and is more trustworthy than the newly inserted node.
-		for (const record of records) {
-			if (record.type !== "childList") continue;
-			for (const removed of record.removedNodes || []) {
-				const titleNode = removed.nodeType === 1
-					? (removed.localName === "title" ? removed : removed.querySelector?.("title"))
-					: (record.target?.localName === "title" ? record.target : null);
-				const value = normalizePageTitle(titleNode?.textContent);
-				if (value) return value;
-			}
-		}
-		// For normal parser insertion, the newly created title text is original.
-		for (const record of records) {
-			if (record.type !== "childList") continue;
-			for (const added of record.addedNodes || []) {
-				const titleNode = added.nodeType === 1
-					? (added.localName === "title" ? added : added.querySelector?.("title"))
-					: (record.target?.localName === "title" ? record.target : null);
-				const value = normalizePageTitle(titleNode?.textContent);
-				if (value) return value;
-			}
-		}
-		return "";
-	}
-
-	function observeAndProtectPageTitle(doc, captureCurrentTitle = true) {
-		try {
-			const view = doc?.defaultView;
-			if (!view || view !== view.top || !doc.documentElement) return;
-			const browser = findBrowserForDocument(doc);
-			if (!browser) return;
-			const url = currentBrowserURL(browser, doc);
-			if (!/^https?:/i.test(url)) return;
-			const MutationObserverClass = view.MutationObserver || window.MutationObserver;
-			if (!MutationObserverClass) return;
-
-			// Protect a title that already exists. At document-element-inserted
-			// this is normally before TWP's document-end translation routine.
-			const existingTitle = getTitleElement(doc);
-			if (existingTitle) {
-				if (captureCurrentTitle) {
-					protectTitleElement(existingTitle, browser, url, "文档初始标题");
-				} else {
-					// Existing tabs may already have been translated before ZenDIY was
-					// loaded. Mark them for future translations, but do not mistake the
-					// current translated title for the original one.
-					try {
-						existingTitle.classList.add("notranslate");
-						existingTitle.setAttribute("translate", "no");
-					} catch (_) {}
-				}
-			}
-
-			const oldObserver = titleProtectionObservers.get(browser);
-			oldObserver?.disconnect?.();
-			const observer = new MutationObserverClass(records => {
-				const originalFromMutation = titleFromMutationRecords(records, doc);
-				if (originalFromMutation) {
-					cacheInitialPageTitle(browser, originalFromMutation, url, "标题变化前的原始文本");
-				}
-
-				const currentTitle = getTitleElement(doc);
-				if (!currentTitle) return;
-				// New/replaced title elements must also be protected, including SPA
-				// pages that replace their <title> node after initial navigation.
-				const wasProtected = currentTitle.classList.contains("notranslate") &&
-					currentTitle.getAttribute("translate") === "no";
-				protectTitleElement(currentTitle, browser, url, "新建或更新的 title 元素");
-				if (wasProtected && originalFromMutation) return;
+			ChromeUtils.registerProcessActor(TITLE_GUARD_ACTOR, {
+				child: {
+					esModuleURI: TITLE_GUARD_MODULE,
+					observers: ["document-element-inserted"],
+				},
+				includeParent: false,
 			});
-
-			observer.observe(doc.documentElement, {
-				subtree: true,
-				childList: true,
-				characterData: true,
-				characterDataOldValue: true,
-			});
-			titleProtectionObservers.set(browser, observer);
-			titleProtectionObserverURLs.set(browser, url);
+			log("已注册网页内容进程标题保护器。", TITLE_GUARD_MODULE);
 		} catch (err) {
-			warn("安装 TWP 标题保护观察器失败：", err);
-		}
-	}
-
-	const documentElementObserver = {
-		observe(subject, topic) {
-			if (topic === "document-element-inserted") observeAndProtectPageTitle(subject, true);
-		},
-	};
-	try {
-		Services.obs.addObserver(documentElementObserver, "document-element-inserted");
-	} catch (err) {
-		warn("注册网页标题保护观察器失败：", err);
-	}
-
-	const pageTitleProgressListener = {
-		onLocationChange(browser, webProgress, request, location, flags) {
-			if (!browser || (webProgress && !webProgress.isTopLevel)) return;
-			try {
-				const sameDocumentFlag = Ci.nsIWebProgressListener.LOCATION_CHANGE_SAME_DOCUMENT;
-				if (typeof sameDocumentFlag === "number" && (flags & sameDocumentFlag)) return;
-			} catch (_) {}
-			const nextURL = location?.spec || browser?.currentURI?.spec || "";
-			const observerURL = titleProtectionObserverURLs.get(browser);
-			if (observerURL && nextURL && observerURL !== nextURL) {
-				titleProtectionObservers.get(browser)?.disconnect?.();
-				titleProtectionObservers.delete(browser);
-				titleProtectionObserverURLs.delete(browser);
+			const message = String(err?.message || err);
+			if (/already registered|already exists|duplicate/i.test(message)) {
+				log("网页内容进程标题保护器已注册；如果刚更新模组，请完全重启 Zen 以加载新模块。");
+			} else {
+				warn("注册网页内容进程标题保护器失败；请确认新增的 .sys.mjs 文件已安装并完全重启 Zen。", err);
 			}
-			const cached = originalPageTitles.get(browser);
-			if (!cached?.url || !nextURL || cached.url !== nextURL) originalPageTitles.delete(browser);
-			pageTitleLocations.set(browser, nextURL);
-		},
-	};
-
-	try {
-		gBrowser.addTabsProgressListener(pageTitleProgressListener);
-		// Existing documents may already have been translated. Protect their
-		// title from the next TWP run, but require a reload to restore original
-		// text when a previous translation has already replaced it.
-		for (const browser of gBrowser.browsers || []) {
-			if (browser.contentDocument) observeAndProtectPageTitle(browser.contentDocument, false);
 		}
-	} catch (err) {
-		warn("无法注册 TWP 网页标题保护：", err);
 	}
+
+	registerTitleGuardActor();
 
 	// ---------- Bookmark folder context-menu command ----------
 
@@ -858,43 +679,16 @@
 	}
 
 
-	function readOriginalMetadataTitle(browser) {
-		try {
-			const doc = browser?.contentDocument;
-			if (!doc) return "";
-			const selectors = [
-				'meta[property="og:title"]',
-				'meta[name="twitter:title"]',
-				'meta[property="twitter:title"]',
-				'meta[name="title"]',
-			];
-			for (const selector of selectors) {
-				const value = doc.querySelector(selector)?.getAttribute("content")?.trim();
-				if (value) return value;
-			}
-		} catch (err) {
-			// Remote content documents may not be directly readable in every build.
-			warn("读取网页原始标题元数据失败，将尝试标题事件缓存：", err);
-		}
-		return "";
+	function normalizeBookmarkTitle(value) {
+		return String(value || "").replace(/\s+/g, " ").trim();
 	}
 
 	function getOriginalBookmarkTitle(browser, tab, uri) {
 		const currentURL = uri?.spec || browser?.currentURI?.spec || "";
-		const cached = originalPageTitles.get(browser);
-		// The document title is marked `notranslate` for TWP, so it should remain
-		// the source-language title. Prefer the early cache, then the protected
-		// title element, then metadata/browser fallbacks.
-		if (cached?.title && (!cached.url || !currentURL || cached.url === currentURL)) {
-			return cached.title;
-		}
-		try {
-			const title = normalizePageTitle(getTitleElement(browser?.contentDocument)?.textContent);
-			if (title) return title;
-		} catch (_) {}
-		const metadataTitle = readOriginalMetadataTitle(browser);
-		if (metadataTitle) return metadataTitle;
-		return String(browser?.contentTitle || tab?.getAttribute("label") || currentURL).trim() || currentURL;
+		// After the content-process guard is active, Gecko's browser.contentTitle
+		// and the tab label remain the original page title because TWP skips it.
+		const browserTitle = normalizeBookmarkTitle(browser?.contentTitle || tab?.getAttribute("label"));
+		return browserTitle || currentURL;
 	}
 
 	async function addCurrentTabToFolder(folderGuid, menuItem) {
@@ -944,7 +738,7 @@
 		relatedTabsAfterSource: isEnabled(PREFS.relatedTabs),
 		bookmarkMenu: isEnabled(PREFS.bookmarkMenu),
 		bookmarkTitleEditor: "always enabled",
-		twpTitleProtection: "<title> notranslate + translate=no",
+		twpTitleProtection: "JSProcessActor content process: <title>.notranslate[translate=no]",
 		bookmarkPosition: getStringPref(PREFS.bookmarkPosition, "end"),
 	});
 })();
