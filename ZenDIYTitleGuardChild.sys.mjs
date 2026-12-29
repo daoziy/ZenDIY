@@ -1,29 +1,27 @@
 /*
- * ZenDIY 0.2.7 - TWP title guard for Gecko content processes.
- *
- * 0.2.5 listened only to "document-element-inserted". Gecko's initial HTML
- * parser notification for a newly created Document root is
- * "initial-document-element-inserted". We now subscribe to both topics and
- * log each stage so a failed actor can be diagnosed without guessing.
+ * ZenDIY 0.2.8 - TWP page-title protection.
+ * Runs as a JSWindowActorChild in the page's own content process.
+ * The early content-document-global-created observer is used because its
+ * subject is a Window, which is suitable for a JSWindowActor. The actor then
+ * watches the document tree until <head>/<title> exists and marks the title
+ * before TWP's document_end content script runs.
  */
 
 const LOG_PREFIX = "[ZenDIY][TitleGuard]";
 const USE_ORIGINAL_TITLE_PREF = "mod.zendiy.bookmark_use_original_title";
 const GUARD_ATTRIBUTE = "data-zendiy-title-guard";
 const documentStates = new WeakMap();
-const OBSERVED_TOPICS = new Set([
-	"initial-document-element-inserted",
-	"document-element-inserted",
-]);
 
-const Services = ChromeUtils.importESModule("resource://gre/modules/Services.sys.mjs").Services;
+const Services = ChromeUtils.importESModule(
+	"resource://gre/modules/Services.sys.mjs"
+).Services;
 
 function log(...args) {
-	console.info(LOG_PREFIX, ...args);
+	try { console.info(LOG_PREFIX, ...args); } catch (_) {}
 }
 
 function warn(...args) {
-	console.warn(LOG_PREFIX, ...args);
+	try { console.warn(LOG_PREFIX, ...args); } catch (_) {}
 }
 
 function shouldProtectTitle() {
@@ -35,15 +33,24 @@ function shouldProtectTitle() {
 	}
 }
 
-function isTopLevelHTTPDocument(doc) {
+function getWindowFromSubject(subject) {
+	try {
+		if (subject?.document) return subject;
+		if (subject?.defaultView?.document) return subject.defaultView;
+	} catch (error) {
+		warn("无法从文档观察通知取得 Window：", error);
+	}
+	return null;
+}
+
+function isEligibleDocument(doc) {
 	try {
 		if (!doc || doc.nodeType !== 9) return false;
-		const view = doc.defaultView;
-		if (!view) return false;
-		if (view !== view.top) return false;
-		return /^https?:$/.test(view.location.protocol || "");
-	} catch (error) {
-		warn("判断网页文档类型失败：", error);
+		const win = doc.defaultView;
+		if (!win || win !== win.top) return false;
+		const protocol = win.location?.protocol || "";
+		return protocol === "http:" || protocol === "https:";
+	} catch (_) {
 		return false;
 	}
 }
@@ -53,6 +60,7 @@ function protectTitle(doc) {
 	try {
 		const title = doc.querySelector("head > title, title");
 		if (!title) return false;
+
 		let changed = false;
 		if (!title.classList.contains("notranslate")) {
 			title.classList.add("notranslate");
@@ -66,8 +74,9 @@ function protectTitle(doc) {
 			title.setAttribute(GUARD_ATTRIBUTE, "active");
 			changed = true;
 		}
+
 		if (changed) {
-			log("已给网页 <title> 添加排除标记：", doc.documentURI || doc.URL || "");
+			log("已保护网页标题：", doc.documentURI || doc.URL || "");
 		}
 		return true;
 	} catch (error) {
@@ -76,66 +85,141 @@ function protectTitle(doc) {
 	}
 }
 
-function watchDocument(doc) {
-	if (!isTopLevelHTTPDocument(doc)) {
-		return;
-	}
+function watchDocument(doc, source = "unknown") {
+	if (!isEligibleDocument(doc)) return false;
+
 	if (documentStates.has(doc)) {
 		protectTitle(doc);
-		return;
+		return true;
 	}
 
-	const view = doc.defaultView;
-	const MutationObserverClass = view?.MutationObserver;
+	const win = doc.defaultView;
+	const MutationObserverClass = win?.MutationObserver;
 	if (!MutationObserverClass) {
 		warn("当前网页没有可用的 MutationObserver：", doc.documentURI || "");
-		return;
+		return false;
 	}
 
-	const state = { head: null, rootObserver: null, headObserver: null };
+	const state = {
+		root: null,
+		head: null,
+		documentObserver: null,
+		rootObserver: null,
+		headObserver: null,
+	};
 	documentStates.set(doc, state);
 
 	const attachHeadObserver = () => {
 		const head = doc.head;
-		if (!head) {
-			protectTitle(doc);
-			return;
-		}
+		if (!head) return;
+
 		if (state.head !== head) {
 			state.headObserver?.disconnect();
 			state.head = head;
 			state.headObserver = new MutationObserverClass(() => protectTitle(doc));
-			state.headObserver.observe(head, { childList: true, subtree: true });
+			state.headObserver.observe(head, {
+				childList: true,
+				subtree: true,
+				attributes: true,
+				attributeFilter: ["class", "translate"],
+			});
 		}
 		protectTitle(doc);
 	};
 
-	const root = doc.documentElement;
-	if (root) {
-		state.rootObserver = new MutationObserverClass(attachHeadObserver);
-		state.rootObserver.observe(root, { childList: true });
-	}
-	attachHeadObserver();
-	log("已开始监视网页标题：", doc.documentURI || doc.URL || "");
+	const attachRootObserver = () => {
+		const root = doc.documentElement;
+		if (!root) return;
+
+		if (state.root !== root) {
+			state.rootObserver?.disconnect();
+			state.root = root;
+			state.rootObserver = new MutationObserverClass(attachHeadObserver);
+			state.rootObserver.observe(root, { childList: true });
+		}
+		attachHeadObserver();
+	};
+
+	// First wait only for the documentElement. Once available, watch its direct
+	// children for <head>, then limit the deep observer to <head> itself.
+	state.documentObserver = new MutationObserverClass(() => {
+		if (doc.documentElement) {
+			state.documentObserver?.disconnect();
+			attachRootObserver();
+		}
+	});
+	state.documentObserver.observe(doc, { childList: true });
+	attachRootObserver();
+
+	log("已为网页安装标题监视器：", {
+		source,
+		url: doc.documentURI || doc.URL || "",
+		readyState: doc.readyState,
+		hasHead: !!doc.head,
+		hasTitle: !!doc.querySelector("title"),
+	});
+	return true;
 }
 
-export class ZenDIYTitleGuardV027Child extends JSProcessActorChild {
+export class ZenDIYTitleGuardV028Child extends JSWindowActorChild {
 	constructor() {
 		super();
-		log("内容进程 Actor 已实例化。");
+		log("WindowActor Child 已实例化。");
+		this._prefObserver = null;
 	}
 
 	actorCreated() {
-		log("内容进程 Actor 已完成初始化。");
+		try {
+			const doc = this.document;
+			log("WindowActor 已创建：", doc?.documentURI || "");
+			if (doc) watchDocument(doc, "actorCreated");
+
+			this._prefObserver = {
+				observe: () => {
+					const currentDoc = this.document;
+					if (currentDoc) {
+						if (shouldProtectTitle()) watchDocument(currentDoc, "preference-change");
+						else log("原标题保护已关闭；重新加载网页后生效。");
+					}
+				},
+			};
+			Services.prefs.addObserver(USE_ORIGINAL_TITLE_PREF, this._prefObserver);
+		} catch (error) {
+			warn("actorCreated 初始化失败：", error);
+		}
 	}
 
 	observe(subject, topic, data) {
-		if (!OBSERVED_TOPICS.has(topic)) return;
-		log("收到文档观察通知：", {
-			topic,
-			nodeType: subject?.nodeType ?? null,
-			url: subject?.documentURI || subject?.URL || "",
-		});
-		watchDocument(subject);
+		try {
+			const win = getWindowFromSubject(subject);
+			const doc = win?.document;
+			log("收到 Window 观察通知：", {
+				topic,
+				url: doc?.documentURI || "",
+				hasDocument: !!doc,
+			});
+			if (doc) watchDocument(doc, topic);
+		} catch (error) {
+			warn("处理 Window 观察通知失败：", error);
+		}
+	}
+
+	handleEvent(event) {
+		if (event?.type !== "DOMContentLoaded" && event?.type !== "pageshow") return;
+		try {
+			const doc = this.document || event.target?.ownerDocument || event.target;
+			if (doc?.nodeType === 9) watchDocument(doc, event.type);
+		} catch (error) {
+			warn("处理网页事件失败：", error);
+		}
+	}
+
+	didDestroy() {
+		try {
+			if (this._prefObserver) {
+				Services.prefs.removeObserver(USE_ORIGINAL_TITLE_PREF, this._prefObserver);
+				this._prefObserver = null;
+			}
+		} catch (_) {}
 	}
 }

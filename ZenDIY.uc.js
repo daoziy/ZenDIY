@@ -1,5 +1,5 @@
 /*
- * ZenDIY 0.2.5
+ * ZenDIY 0.2.8
  * Target: Zen Browser 1.28b / Firefox 162.x
  *
  * Features are configurable through Sine's native mod preferences page.
@@ -18,7 +18,7 @@
 	"use strict";
 
 	const MOD = "[ZenDIY]";
-	const VERSION = "0.2.7";
+	const VERSION = "0.2.8";
 	const PREF_CLOSE_MRU = "zen.tabs.select-recently-used-on-close";
 	const PREFS = Object.freeze({
 		closeLeft: "mod.zendiy.enable_left_tab_on_close",
@@ -319,57 +319,101 @@
 
 	tabContainer.addEventListener("TabOpen", onTabOpen, true);
 
-	// ---------- Protect TWP page titles in the content process ----------
+	// ---------- Protect TWP page titles with a JSWindowActor ----------
 
-	// This script runs in the browser (parent) process. Fission web content
-	// lives in content processes, so a parent-process document observer cannot
-	// reliably modify the page DOM. A JSProcessActorChild observes
-	// document-element-inserted inside each content process and marks <title>
-	// before TWP's document_end content script translates the page.
-	const TITLE_GUARD_ACTOR = "ZenDIYTitleGuardV027";
+	// content-document-global-created provides a Window subject, which is the
+	// correct observer entry point for JSWindowActorChild. The child attaches a
+	// lightweight observer before page scripts can let TWP rewrite <title>.
+	const TITLE_GUARD_ACTOR = "ZenDIYTitleGuardV028";
 	const TITLE_GUARD_MODULE = "chrome://sine/content/ZenDIY/ZenDIYTitleGuardChild.sys.mjs";
 
 	function registerTitleGuardActor() {
 		try {
-			if (typeof ChromeUtils?.registerProcessActor !== "function") {
-				warn("当前 Firefox/Zen 不支持 JSProcessActor，无法在网页内容进程保护 TWP 标题。");
-				return;
+			if (typeof ChromeUtils?.registerWindowActor !== "function") {
+				warn("当前 Firefox/Zen 不支持 JSWindowActor，无法在网页内容进程保护 TWP 标题。");
+				return false;
 			}
-			ChromeUtils.registerProcessActor(TITLE_GUARD_ACTOR, {
-				// Gecko 152+ defaults JS actors to not being loadable in untrusted
-				// web content processes. This actor only annotates the page's own
-				// <title> element, so explicitly allow the web process family.
-				// "web" is a prefix match and includes webIsolated=https://... .
+
+			ChromeUtils.registerWindowActor(TITLE_GUARD_ACTOR, {
 				remoteTypes: ["web"],
 				safeForUntrustedWebProcess: true,
+				allFrames: false,
+				includeChrome: false,
 				child: {
 					esModuleURI: TITLE_GUARD_MODULE,
-					// initial-document-element-inserted is the Document-level
-					// notification fired by Gecko when the initial root element
-					// is created. Keep document-element-inserted as a fallback.
-					observers: [
-						"initial-document-element-inserted",
-						"document-element-inserted",
-					],
+					observers: ["content-document-global-created"],
+					events: {
+						DOMContentLoaded: { capture: true },
+						pageshow: { capture: true },
+					},
 				},
-				includeParent: false,
 			});
-			log("已注册网页内容进程标题保护器。", {
+			log("已注册网页标题保护 WindowActor。", {
 				actor: TITLE_GUARD_ACTOR,
 				module: TITLE_GUARD_MODULE,
-				observers: ["initial-document-element-inserted", "document-element-inserted"],
+				observer: "content-document-global-created",
 			});
+			return true;
 		} catch (err) {
 			const message = String(err?.message || err);
 			if (/already registered|already exists|duplicate/i.test(message)) {
-				log("网页内容进程标题保护器已注册；如果刚更新模组，请完全重启 Zen 以加载新模块。");
-			} else {
-				warn("注册网页内容进程标题保护器失败；请确认新增的 .sys.mjs 文件已安装并完全重启 Zen。", err);
+				log("网页标题保护 WindowActor 已注册；继续初始化现有标签。");
+				return true;
 			}
+			warn("注册网页标题保护 WindowActor 失败：", err);
+			return false;
 		}
 	}
 
-	registerTitleGuardActor();
+	function activateTitleGuardForExistingTabs() {
+		if (!isEnabled(PREFS.bookmarkOriginalTitle)) {
+			log("原标题保护设置已关闭；跳过现有标签初始化。");
+			return;
+		}
+
+		let activated = 0;
+		let skipped = 0;
+		for (const browser of gBrowser.browsers || []) {
+			try {
+				const uri = browser.currentURI;
+				if (!uri || !["http", "https"].includes(uri.scheme)) {
+					skipped++;
+					continue;
+				}
+				const windowGlobal = browser.browsingContext?.currentWindowGlobal;
+				if (!windowGlobal) {
+					skipped++;
+					continue;
+				}
+				windowGlobal.getActor(TITLE_GUARD_ACTOR);
+				activated++;
+			} catch (err) {
+				warn("初始化现有标签标题保护失败：", browser.currentURI?.spec || "", err);
+			}
+		}
+		log("已为现有网页标签请求标题保护 Actor。", { activated, skipped });
+	}
+
+	const titleGuardRegistered = registerTitleGuardActor();
+	if (titleGuardRegistered) {
+		// Existing tabs were created before the actor registration; explicitly
+		// instantiate the actor for each existing top-level WindowGlobal.
+		window.setTimeout(activateTitleGuardForExistingTabs, 0);
+	}
+
+	try {
+		Services.prefs.addObserver(PREFS.bookmarkOriginalTitle, {
+			observe() {
+				if (isEnabled(PREFS.bookmarkOriginalTitle)) {
+					activateTitleGuardForExistingTabs();
+				} else {
+					log("原标题保护已关闭；当前页面的标记将在重新加载后停止生效。");
+				}
+			},
+		});
+	} catch (err) {
+		warn("注册原标题设置监听失败：", err);
+	}
 
 	// ---------- Bookmark folder context-menu command ----------
 
@@ -387,8 +431,14 @@
 	// the actual bookmark database service.
 	const PlacesUtils = importSymbol("resource://gre/modules/PlacesUtils.sys.mjs", "PlacesUtils");
 	const PlacesTransactions = importSymbol("resource://gre/modules/PlacesTransactions.sys.mjs", "PlacesTransactions");
-	const PlacesUIUtils = importSymbol("resource:///modules/PlacesUIUtils.sys.mjs", "PlacesUIUtils") ||
-		window.PlacesUIUtils || null;
+	let PlacesUIUtils = window.PlacesUIUtils || null;
+	if (!PlacesUIUtils) {
+		try {
+			PlacesUIUtils = ChromeUtils.importESModule("resource:///modules/PlacesUIUtils.sys.mjs").PlacesUIUtils || null;
+		} catch (_) {
+			// Optional helper only; folder context detection has independent fallbacks.
+		}
+	}
 
 	function getPlacesNodeFromTrigger(trigger, popup) {
 		if (!trigger) return popup?._view?.selectedNode || null;
@@ -758,7 +808,7 @@
 		bookmarkTitleEditor: "always enabled",
 		useOriginalBookmarkTitle: isEnabled(PREFS.bookmarkOriginalTitle),
 		twpTitleProtection: isEnabled(PREFS.bookmarkOriginalTitle)
-			? "JSProcessActor loaded from Sine mod folder; marks title notranslate"
+			? "JSWindowActorChild observes content-document-global-created and marks title notranslate"
 			: "disabled by bookmark title preference",
 		bookmarkPosition: getStringPref(PREFS.bookmarkPosition, "end"),
 	});
