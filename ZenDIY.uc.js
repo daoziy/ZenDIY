@@ -1,5 +1,5 @@
 /*
- * ZenDIY 0.2.9
+ * ZenDIY 0.2.10
  * Target: Zen Browser 1.28b / Firefox 162.x
  *
  * Features are configurable through Sine's native mod preferences page.
@@ -18,7 +18,7 @@
 	"use strict";
 
 	const MOD = "[ZenDIY]";
-	const VERSION = "0.2.9";
+	const VERSION = "0.2.10";
 	const PREF_CLOSE_MRU = "zen.tabs.select-recently-used-on-close";
 	const PREFS = Object.freeze({
 		closeLeft: "mod.zendiy.enable_left_tab_on_close",
@@ -487,32 +487,38 @@
 		const oldEditor = document.getElementById("zendiy-bookmark-title-editor");
 		oldEditor?.remove();
 
-		const overlay = createHTML("div");
-		overlay.id = "zendiy-bookmark-title-editor";
-		overlay.setAttribute("role", "presentation");
-		overlay.style.cssText = [
-			"position:fixed", "inset:0", "z-index:2147483647", "display:flex",
-			"align-items:center", "justify-content:center", "padding:24px",
-			"background:rgba(10,15,28,.34)", "backdrop-filter:blur(4px)",
-		].join(";");
-
+		// Non-modal floating editor: no full-window backdrop, no page-wide event
+		// interception, and no aria-modal=true. The web page remains interactive.
 		const dialog = createHTML("section");
+		dialog.id = "zendiy-bookmark-title-editor";
 		dialog.setAttribute("role", "dialog");
-		dialog.setAttribute("aria-modal", "true");
+		dialog.setAttribute("aria-modal", "false");
 		dialog.setAttribute("aria-labelledby", "zendiy-bookmark-title-heading");
 		dialog.style.cssText = [
-			"box-sizing:border-box", "width:min(420px,100%)", "padding:22px 22px 18px",
-			"border:1px solid var(--arrowpanel-border-color,rgba(0,0,0,.12))",
-			"border-radius:16px", "background:var(--arrowpanel-background,#fff)",
+			"position:fixed", "z-index:2147483647", "top:16px", "left:16px", "right:auto",
+			"box-sizing:border-box", "width:min(390px,calc(100vw - 28px))",
+			"max-height:calc(100vh - 28px)", "overflow:auto", "padding:17px 18px 15px",
+			"border:1px solid var(--arrowpanel-border-color,rgba(0,0,0,.16))",
+			"border-radius:14px", "background:var(--arrowpanel-background,#fff)",
 			"color:var(--arrowpanel-color,#202124)",
-			"box-shadow:0 22px 70px rgba(0,0,0,.28)",
-			"font:menu", "display:flex", "flex-direction:column", "gap:12px",
+			"box-shadow:0 12px 38px rgba(0,0,0,.24)",
+			"font:menu", "display:flex", "flex-direction:column", "gap:11px",
 		].join(";");
 
 		const heading = createHTML("div");
 		heading.id = "zendiy-bookmark-title-heading";
-		heading.textContent = "添加网页到文件夹";
-		heading.style.cssText = "font-size:16px;font-weight:650;letter-spacing:.1px;";
+		heading.style.cssText = [
+			"display:flex", "align-items:center", "justify-content:space-between", "gap:12px",
+			"font-size:15px", "font-weight:650", "letter-spacing:.1px",
+			"cursor:grab", "user-select:none", "-moz-user-select:none", "padding:1px 0 3px",
+		].join(";");
+
+		const headingTitle = createHTML("span");
+		headingTitle.textContent = "添加网页到文件夹";
+		const dragHint = createHTML("span");
+		dragHint.textContent = "⠿ 可拖动";
+		dragHint.style.cssText = "font-size:11px;font-weight:400;opacity:.5;white-space:nowrap;";
+		heading.append(headingTitle, dragHint);
 
 		const destination = createHTML("div");
 		destination.textContent = `目标文件夹：${draft.folderTitle || "书签文件夹"}`;
@@ -562,15 +568,82 @@
 		const saveButton = makeButton("添加书签", true);
 		footer.append(cancelButton, saveButton);
 		dialog.append(heading, destination, fieldLabel, input, status, footer);
-		overlay.appendChild(dialog);
-		document.documentElement.appendChild(overlay);
+		document.documentElement.appendChild(dialog);
+
+		// Place the floating card inside the selected browser's content area,
+		// rather than over the browser toolbar. Only the card itself receives
+		// pointer events; the rest of the page has no overlay above it.
+		const placeInitially = () => {
+			const panelRect = dialog.getBoundingClientRect();
+			const browserRect = gBrowser.selectedBrowser?.getBoundingClientRect?.();
+			const area = browserRect?.width > 0
+				? browserRect
+				: { left: 12, right: window.innerWidth - 12, top: 12, bottom: window.innerHeight - 12 };
+			const minLeft = Math.max(12, area.left + 12);
+			const maxLeft = Math.max(minLeft, Math.min(window.innerWidth - panelRect.width - 12, area.right - panelRect.width - 14));
+			const minTop = Math.max(12, area.top + 12);
+			const maxTop = Math.max(minTop, window.innerHeight - panelRect.height - 12);
+			dialog.style.left = `${maxLeft}px`;
+			dialog.style.top = `${Math.min(minTop, maxTop)}px`;
+		};
+		placeInitially();
+
+		let dragState = null;
+		const onPointerMove = event => {
+			if (!dragState) return;
+			const rect = dialog.getBoundingClientRect();
+			const maxLeft = Math.max(8, window.innerWidth - rect.width - 8);
+			const maxTop = Math.max(8, window.innerHeight - rect.height - 8);
+			const left = Math.max(8, Math.min(maxLeft, event.clientX - dragState.offsetX));
+			const top = Math.max(8, Math.min(maxTop, event.clientY - dragState.offsetY));
+			dialog.style.left = `${left}px`;
+			dialog.style.top = `${top}px`;
+		};
+		const onPointerUp = () => {
+			if (!dragState) return;
+			dragState = null;
+			heading.style.cursor = "grab";
+			window.removeEventListener("pointermove", onPointerMove, true);
+			window.removeEventListener("pointerup", onPointerUp, true);
+			window.removeEventListener("pointercancel", onPointerUp, true);
+		};
+		heading.addEventListener("pointerdown", event => {
+			if (event.button !== 0 || event.target.closest?.("button,input")) return;
+			const rect = dialog.getBoundingClientRect();
+			dragState = {
+				offsetX: event.clientX - rect.left,
+				offsetY: event.clientY - rect.top,
+			};
+			heading.style.cursor = "grabbing";
+			window.addEventListener("pointermove", onPointerMove, true);
+			window.addEventListener("pointerup", onPointerUp, true);
+			window.addEventListener("pointercancel", onPointerUp, true);
+			event.preventDefault();
+		});
 
 		let finished = false;
 		const closeEditor = () => {
 			if (finished) return;
 			finished = true;
-			overlay.remove();
+			onPointerUp();
+			window.removeEventListener("resize", onResize);
+			const restoreBrowserFocus = dialog.contains(document.activeElement);
+			dialog.remove();
+			if (restoreBrowserFocus) {
+				window.setTimeout(() => {
+					try { gBrowser.selectedBrowser?.focus(); } catch (_) {}
+				}, 0);
+			}
 		};
+		const onResize = () => {
+			const rect = dialog.getBoundingClientRect();
+			const left = Math.max(8, Math.min(window.innerWidth - rect.width - 8, rect.left));
+			const top = Math.max(8, Math.min(window.innerHeight - rect.height - 8, rect.top));
+			dialog.style.left = `${left}px`;
+			dialog.style.top = `${top}px`;
+		};
+		window.addEventListener("resize", onResize);
+
 		const submit = async () => {
 			if (finished) return;
 			const title = input.value.trim() || draft.uri.spec;
@@ -593,10 +666,7 @@
 
 		cancelButton.addEventListener("click", closeEditor);
 		saveButton.addEventListener("click", submit);
-		overlay.addEventListener("mousedown", event => {
-			if (event.target === overlay) closeEditor();
-		});
-		overlay.addEventListener("keydown", event => {
+		dialog.addEventListener("keydown", event => {
 			if (event.key === "Escape") {
 				event.preventDefault();
 				closeEditor();
@@ -606,9 +676,14 @@
 			}
 		});
 
+		// Selecting the title remains convenient, but focus is not trapped:
+		// clicking or scrolling anywhere outside this small card interacts with
+		// the underlying web page normally.
 		window.requestAnimationFrame(() => {
-			input.focus();
-			input.select();
+			if (!finished) {
+				input.focus();
+				input.select();
+			}
 		});
 	}
 
