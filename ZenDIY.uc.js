@@ -1,5 +1,5 @@
 /*
- * ZenDIY 0.2.8
+ * ZenDIY 0.2.9
  * Target: Zen Browser 1.28b / Firefox 162.x
  *
  * Features are configurable through Sine's native mod preferences page.
@@ -18,14 +18,13 @@
 	"use strict";
 
 	const MOD = "[ZenDIY]";
-	const VERSION = "0.2.8";
+	const VERSION = "0.2.9";
 	const PREF_CLOSE_MRU = "zen.tabs.select-recently-used-on-close";
 	const PREFS = Object.freeze({
 		closeLeft: "mod.zendiy.enable_left_tab_on_close",
 		relatedTabs: "mod.zendiy.open_related_tabs_after_current",
 		bookmarkMenu: "mod.zendiy.enable_bookmark_folder_action",
 		bookmarkPosition: "mod.zendiy.bookmark_position",
-		bookmarkOriginalTitle: "mod.zendiy.bookmark_use_original_title",
 	});
 	const BOOKMARK_ITEM_ID = "zendiy-add-page-to-folder";
 	const BOOKMARK_SEPARATOR_ID = "zendiy-bookmark-folder-separator";
@@ -177,7 +176,7 @@
 
 	function patchRemoveTab() {
 		const originalRemoveTab = gBrowser.removeTab;
-		if (typeof originalRemoveTab !== "function" || originalRemoveTab.__zwkWrapped) {
+		if (typeof originalRemoveTab !== "function" || originalRemoveTab.__zenDIYWrapped) {
 			warn("无法包装 gBrowser.removeTab；将仅使用 TabClose 事件作为备用。");
 			return false;
 		}
@@ -197,8 +196,8 @@
 			if (targetTab) scheduleFocusAfterClose(closingTab, targetTab, "removeTab");
 			return result;
 		};
-		wrappedRemoveTab.__zwkWrapped = true;
-		wrappedRemoveTab.__zwkOriginal = originalRemoveTab;
+		wrappedRemoveTab.__zenDIYWrapped = true;
+		wrappedRemoveTab.__zenDIYOriginal = originalRemoveTab;
 
 		try {
 			gBrowser.removeTab = wrappedRemoveTab;
@@ -318,102 +317,6 @@
 	}
 
 	tabContainer.addEventListener("TabOpen", onTabOpen, true);
-
-	// ---------- Protect TWP page titles with a JSWindowActor ----------
-
-	// content-document-global-created provides a Window subject, which is the
-	// correct observer entry point for JSWindowActorChild. The child attaches a
-	// lightweight observer before page scripts can let TWP rewrite <title>.
-	const TITLE_GUARD_ACTOR = "ZenDIYTitleGuardV028";
-	const TITLE_GUARD_MODULE = "chrome://sine/content/ZenDIY/ZenDIYTitleGuardChild.sys.mjs";
-
-	function registerTitleGuardActor() {
-		try {
-			if (typeof ChromeUtils?.registerWindowActor !== "function") {
-				warn("当前 Firefox/Zen 不支持 JSWindowActor，无法在网页内容进程保护 TWP 标题。");
-				return false;
-			}
-
-			ChromeUtils.registerWindowActor(TITLE_GUARD_ACTOR, {
-				remoteTypes: ["web"],
-				safeForUntrustedWebProcess: true,
-				allFrames: false,
-				includeChrome: false,
-				child: {
-					esModuleURI: TITLE_GUARD_MODULE,
-					observers: ["content-document-global-created"],
-					events: {
-						DOMContentLoaded: { capture: true },
-						pageshow: { capture: true },
-					},
-				},
-			});
-			log("已注册网页标题保护 WindowActor。", {
-				actor: TITLE_GUARD_ACTOR,
-				module: TITLE_GUARD_MODULE,
-				observer: "content-document-global-created",
-			});
-			return true;
-		} catch (err) {
-			const message = String(err?.message || err);
-			if (/already registered|already exists|duplicate/i.test(message)) {
-				log("网页标题保护 WindowActor 已注册；继续初始化现有标签。");
-				return true;
-			}
-			warn("注册网页标题保护 WindowActor 失败：", err);
-			return false;
-		}
-	}
-
-	function activateTitleGuardForExistingTabs() {
-		if (!isEnabled(PREFS.bookmarkOriginalTitle)) {
-			log("原标题保护设置已关闭；跳过现有标签初始化。");
-			return;
-		}
-
-		let activated = 0;
-		let skipped = 0;
-		for (const browser of gBrowser.browsers || []) {
-			try {
-				const uri = browser.currentURI;
-				if (!uri || !["http", "https"].includes(uri.scheme)) {
-					skipped++;
-					continue;
-				}
-				const windowGlobal = browser.browsingContext?.currentWindowGlobal;
-				if (!windowGlobal) {
-					skipped++;
-					continue;
-				}
-				windowGlobal.getActor(TITLE_GUARD_ACTOR);
-				activated++;
-			} catch (err) {
-				warn("初始化现有标签标题保护失败：", browser.currentURI?.spec || "", err);
-			}
-		}
-		log("已为现有网页标签请求标题保护 Actor。", { activated, skipped });
-	}
-
-	const titleGuardRegistered = registerTitleGuardActor();
-	if (titleGuardRegistered) {
-		// Existing tabs were created before the actor registration; explicitly
-		// instantiate the actor for each existing top-level WindowGlobal.
-		window.setTimeout(activateTitleGuardForExistingTabs, 0);
-	}
-
-	try {
-		Services.prefs.addObserver(PREFS.bookmarkOriginalTitle, {
-			observe() {
-				if (isEnabled(PREFS.bookmarkOriginalTitle)) {
-					activateTitleGuardForExistingTabs();
-				} else {
-					log("原标题保护已关闭；当前页面的标记将在重新加载后停止生效。");
-				}
-			},
-		});
-	} catch (err) {
-		warn("注册原标题设置监听失败：", err);
-	}
 
 	// ---------- Bookmark folder context-menu command ----------
 
@@ -750,11 +653,10 @@
 		return String(value || "").replace(/\s+/g, " ").trim();
 	}
 
-	function getOriginalBookmarkTitle(browser, tab, uri) {
+	function getCurrentBookmarkTitle(browser, tab, uri) {
 		const currentURL = uri?.spec || browser?.currentURI?.spec || "";
-		// When the “use original title” preference is enabled, the content-process
-		// title guard prevents TWP from rewriting the page title. When disabled,
-		// this reads the title currently exposed by Gecko (which TWP may translate).
+		// The companion Tampermonkey script keeps the document <title> in its
+		// original language. Read Gecko's current tab title; fall back to the URL.
 		const browserTitle = normalizeBookmarkTitle(browser?.contentTitle || tab?.getAttribute("label"));
 		return browserTitle || currentURL;
 	}
@@ -782,7 +684,7 @@
 				throw new Error("javascript: 和 data: 页面不能保存为书签。");
 			}
 
-			const title = getOriginalBookmarkTitle(browser, tab, uri);
+			const title = getCurrentBookmarkTitle(browser, tab, uri);
 			const draft = {
 				folderGuid,
 				folderTitle: folder.title || "书签文件夹",
@@ -806,10 +708,6 @@
 		relatedTabsAfterSource: isEnabled(PREFS.relatedTabs),
 		bookmarkMenu: isEnabled(PREFS.bookmarkMenu),
 		bookmarkTitleEditor: "always enabled",
-		useOriginalBookmarkTitle: isEnabled(PREFS.bookmarkOriginalTitle),
-		twpTitleProtection: isEnabled(PREFS.bookmarkOriginalTitle)
-			? "JSWindowActorChild observes content-document-global-created and marks title notranslate"
-			: "disabled by bookmark title preference",
 		bookmarkPosition: getStringPref(PREFS.bookmarkPosition, "end"),
 	});
 })();

@@ -3,15 +3,15 @@
   "homepage": "",
   "author": "Local customization",
   "name": "ZenDIY",
-  "description": "Zen 浏览器个人定制：标签行为、快速书签收藏，以及 TWP 标题保护",
-  "version": "0.2.8",
+  "description": "Zen 浏览器个人定制：标签页行为、关闭后激活上方标签，以及快速书签收藏。",
+  "version": "0.2.9",
   "createdAt": "2026-12-27",
   "updatedAt": "2026-12-29",
   "readme": "README_zh-CN.md",
   "scripts": {
     "ZenDIY.uc.js": {
-      "name": "ZenDIY Core",
-      "description": "ZenDIY 核心脚本：标签行为、快速书签及网页标题保护注册器",
+      "name": "ZenDIY 核心",
+      "description": "管理标签页打开与关闭行为、书签文件夹右键收藏。",
       "include": [
         "chrome://browser/content/browser.xhtml"
       ]
