@@ -35,7 +35,7 @@
   },
   {
     "property": "mod.zendiy.bookmark_editor_position",
-    "label": "添加网页窗口默认位置（九宫格）",
+    "label": "添加网页窗口默认位置",
     "type": "dropdown",
     "defaultValue": "top-center",
     "options": [
@@ -79,7 +79,7 @@
   },
   {
     "property": "mod.zendiy.bookmark_editor_reference",
-    "label": "窗口位置参照区域",
+    "label": "添加窗口位置参照区域",
     "type": "dropdown",
     "defaultValue": "window",
     "options": [
