@@ -1,5 +1,5 @@
 /*
- * ZenDIY 0.2.10
+ * ZenDIY 0.2.11
  * Target: Zen Browser 1.28b / Firefox 162.x
  *
  * Features are configurable through Sine's native mod preferences page.
@@ -18,7 +18,7 @@
 	"use strict";
 
 	const MOD = "[ZenDIY]";
-	const VERSION = "0.2.10";
+	const VERSION = "0.2.11";
 	const PREF_CLOSE_MRU = "zen.tabs.select-recently-used-on-close";
 	const PREFS = Object.freeze({
 		closeLeft: "mod.zendiy.enable_left_tab_on_close",
@@ -580,10 +580,12 @@
 				? browserRect
 				: { left: 12, right: window.innerWidth - 12, top: 12, bottom: window.innerHeight - 12 };
 			const minLeft = Math.max(12, area.left + 12);
-			const maxLeft = Math.max(minLeft, Math.min(window.innerWidth - panelRect.width - 12, area.right - panelRect.width - 14));
+			const maxLeft = Math.max(minLeft, Math.min(window.innerWidth - panelRect.width - 12, area.right - panelRect.width - 12));
+			const centeredLeft = area.left + (area.width - panelRect.width) / 2;
 			const minTop = Math.max(12, area.top + 12);
 			const maxTop = Math.max(minTop, window.innerHeight - panelRect.height - 12);
-			dialog.style.left = `${maxLeft}px`;
+			// Keep the existing vertical offset; center only along the horizontal axis.
+			dialog.style.left = `${Math.max(minLeft, Math.min(maxLeft, centeredLeft))}px`;
 			dialog.style.top = `${Math.min(minTop, maxTop)}px`;
 		};
 		placeInitially();
